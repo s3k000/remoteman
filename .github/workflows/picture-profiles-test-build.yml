@@ -1,0 +1,74 @@
+# Test builds of the Apple viewers from this branch. Not part of any pull request.
+name: Apple viewers (picture profiles, test build)
+on:
+  push:
+    branches: [viewer-picture-profiles-build]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-26-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          ls -d /Applications/Xcode_*.app
+          XC=$(ls -d /Applications/Xcode_*.app | grep -viE 'beta|candidate' | sort -V | tail -1)
+          sudo xcode-select -s "$XC"
+          rustup target add aarch64-apple-darwin
+          brew install xcodegen
+          xcodebuild -version
+      - name: Profile tests
+        run: |
+          swiftc apple/Shared/PictureProfile.swift apple/Tests/picture-profile/main.swift -o /tmp/picture-profile
+          /tmp/picture-profile
+      - name: Update-check tests (unchanged, for comparison)
+        continue-on-error: true
+        run: |
+          swiftc apple/Mac/UpdateCheck.swift apple/Tests/update-check/main.swift -o /tmp/update-check
+          /tmp/update-check
+      - name: Core
+        run: apple/build-core.sh mac
+      - name: Viewer (ad hoc signed)
+        run: ONLY=viewer apple/package-macos.sh
+      - name: Build log
+        if: always()
+        run: |
+          grep -E 'error:|warning:.*(PictureProfile|SessionView|SettingsView|ViewerSession|InputSettings)' apple/build/release-work/viewer.log | sort -u || true
+          tail -n 40 apple/build/release-work/viewer.log || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remoteman-viewer-macos-profiles-${{ matrix.os }}
+          path: |
+            apple/build/release/*.dmg
+            apple/build/release/*.sha256
+          if-no-files-found: error
+  ios:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          XC=$(ls -d /Applications/Xcode_*.app | grep -viE 'beta|candidate' | sort -V | tail -1)
+          sudo xcode-select -s "$XC"
+          rustup target add aarch64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim
+          brew install xcodegen
+      - name: Core
+        run: apple/build-core.sh
+      - name: Viewer for the simulator (compile check, unsigned)
+        run: |
+          cd apple
+          xcodegen generate --quiet
+          xcodebuild build -project Remoteman.xcodeproj -scheme Remoteman -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' -derivedDataPath build/dd \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO > build/ios.log 2>&1 \
+            || { grep -E 'error:' build/ios.log | sort -u; tail -n 40 build/ios.log; exit 1; }
+          grep -E 'warning:.*(PictureProfile|SettingsScreens|ViewerSession|InputSettings)' build/ios.log | sort -u || true
+          tail -n 5 build/ios.log
