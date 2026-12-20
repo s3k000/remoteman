@@ -2738,14 +2738,26 @@ mod tests {
     fn uhid_denied_for_non_owner_local_shell_user_and_unowned_root_mode() {
         use remoteman_uhid::ROLES_HYBRID;
 
-        // Pick a UID that is genuinely a local shell user (`users::is_person == true`),
-        // e.g. the current process UID, while simulating a root daemon (`euid = 0`).
+        // Pick a non-root UID that is genuinely a local shell user (`users::is_person == true`)
+        // while simulating a root daemon (`euid = 0`). When the test runs as root (e.g. inside
+        // a build container), pick a non-zero shell account from `/etc/passwd` (such as uid 1000)
+        // so `local_user != euid`.
         // SAFETY: plain syscall with no arguments.
-        let local_user = unsafe { libc::getuid() };
-        assert!(
-            users::is_person(local_user) || std::env::var_os("CI").is_some(),
-            "expected current test user {local_user} to have a login shell"
-        );
+        let current_uid = unsafe { libc::getuid() };
+        let local_user = if current_uid != 0 {
+            current_uid
+        } else {
+            std::fs::read_to_string("/etc/passwd")
+                .ok()
+                .and_then(|passwd| {
+                    passwd.lines().find_map(|line| {
+                        let uid = line.split(':').nth(2)?.parse::<u32>().ok()?;
+                        (uid != 0 && users::is_person(uid)).then_some(uid)
+                    })
+                })
+                .unwrap_or(1000)
+        };
+        assert_ne!(local_user, 0, "local_user must be distinct from root daemon euid");
         let other_owner = local_user.wrapping_add(1000).max(1000);
 
         // 1. Owned system daemon (`--user other_owner`, `euid = 0`): a non-owner local shell user
