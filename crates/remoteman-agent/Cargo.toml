@@ -16,6 +16,7 @@ remoteman-encode = { path = "../remoteman-encode" }
 remoteman-desktop = { path = "../remoteman-desktop" }
 remoteman-audio = { path = "../remoteman-audio" }
 remoteman-camera = { path = "../remoteman-camera" }
+remoteman-uhid = { path = "../remoteman-uhid" }
 anyhow = "1"
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }

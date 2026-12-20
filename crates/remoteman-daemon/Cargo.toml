@@ -16,6 +16,7 @@ path = "src/main.rs"
 remoteman-core = { path = "../remoteman-core" }
 # Telling the local network this host is here (Avahi).
 remoteman-desktop = { path = "../remoteman-desktop" }
+remoteman-uhid = { path = "../remoteman-uhid" }
 anyhow = "1"
 libc = "0.2"
 serde_json = "1"

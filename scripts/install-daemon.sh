@@ -36,6 +36,7 @@ DEST=${RM_DESTDIR:-}
 LIB=/usr/local/lib/remoteman
 STATE=/var/lib/remoteman
 UNIT=$DEST/etc/systemd/system/remotemand.service
+UHID_CONF=$DEST/etc/modules-load.d/remoteman-uhid.conf
 AGENT=/etc/systemd/user/remoteman-agent.service
 WANTS=/etc/systemd/user/gnome-session.target.wants
 # Plasma Login (KDE): the agent starts on its login screen (plasma-login-wayland.target, as the
@@ -49,10 +50,11 @@ GREETD_WANTS=/etc/systemd/user/graphical-session.target.wants
 # login screen's user can see it, with an Exec that exists.
 DESKTOP_FILE=/usr/local/share/applications/dev.remoteman.Host.desktop
 dm=$(basename "$(readlink -f /etc/systemd/system/display-manager.service 2>/dev/null)" .service 2>/dev/null)
-# The programs, the libraries that travel with them if there are any, and the two unit files.
+# The programs, the libraries that travel with them if there are any, the two unit files,
+# and the modules-load.d entry for /dev/uhid.
 place() {
     how=$1
-    install -d -m 755 "$DEST$LIB" "$DEST$WANTS" "$(dirname "$UNIT")"
+    install -d -m 755 "$DEST$LIB" "$DEST$WANTS" "$(dirname "$UNIT")" "$(dirname "$UHID_CONF")"
     install -m 755 "$PAYLOAD/remotemand" "$PAYLOAD/remoteman-agent" "$DEST$LIB/"
     # Which version this is, where the AppImage says it: Remoteman Host offers to update only a
     # host older than itself. A build of the source says none.
@@ -74,6 +76,12 @@ place() {
     sed -e "s|^ExecStart=/usr/lib/remoteman/remotemand.*|ExecStart=$LIB/remotemand --user $U --login $how|" "$UNITS/system/remotemand.service" > "$UNIT"
     sed -e "s|=/usr/lib/remoteman/remoteman-agent|=$LIB/remoteman-agent|" "$UNITS/user/remoteman-agent.service" > "$DEST$AGENT"
     ln -sf "$AGENT" "$DEST$WANTS/remoteman-agent.service"
+    if [ -f "$UNITS/../modules-load.d/remoteman-uhid.conf" ]; then
+        install -m 644 "$UNITS/../modules-load.d/remoteman-uhid.conf" "$UHID_CONF"
+    else
+        printf 'uhid\n' > "$UHID_CONF"
+        chmod 644 "$UHID_CONF"
+    fi
     if [ "$dm" = plasmalogin ]; then
         for w in $PLASMA_WANTS; do
             install -d -m 755 "$DEST$w"
@@ -87,11 +95,54 @@ place() {
         ln -sf "$AGENT" "$DEST$GREETD_WANTS/remoteman-agent.service"
     fi
 }
+
+unplace() {
+    rm -f "$DEST$WANTS/remoteman-agent.service" "$DEST$AGENT" "$UNIT" "$DEST$DESKTOP_FILE" "$UHID_CONF"
+    rmdir "$DEST$WANTS" 2>/dev/null || true
+    for w in $PLASMA_WANTS; do
+        rm -f "$DEST$w/remoteman-agent.service"
+        rmdir "$DEST$w" 2>/dev/null || true
+    done
+    rm -rf "$DEST$LIB"
+}
+
+show_uhid() {
+    if [ -c /dev/uhid ]; then
+        dev_state=present
+    else
+        dev_state=missing
+    fi
+    if [ -f "$UHID_CONF" ]; then
+        conf_state=installed
+    else
+        conf_state="not installed"
+    fi
+    echo "kernel uhid: /dev/uhid $dev_state, modules-load.d/remoteman-uhid.conf $conf_state"
+    if [ "$dev_state" = missing ]; then
+        echo "  hint: run 'sudo modprobe uhid' to enable /dev/uhid now (agent will fall back to EIS/desktop automatically)"
+    fi
+}
+
 if [ -n "$DEST" ]; then
-    [ "${1:-}" = install ] || { echo "RM_DESTDIR is for install only"; exit 1; }
-    U=${SUDO_USER:-$(id -un)}
-    place "${2:-screen}"
-    echo "laid out under $DEST; nothing else was touched"
+    case "${1:-}" in
+    install)
+        how=${2:-screen}
+        case "$how" in screen|key) ;; *) echo "install [screen|key]"; exit 1 ;; esac
+        U=${SUDO_USER:-$(id -un)}
+        place "$how"
+        echo "laid out under $DEST; nothing else was touched"
+        ;;
+    status)
+        show_uhid
+        ;;
+    remove)
+        unplace
+        echo "removed from under $DEST; nothing else was touched"
+        ;;
+    *)
+        echo "RM_DESTDIR is for install, status, or remove only"; exit 1
+        ;;
+    esac
     exit 0
 fi
 [ "$(id -u)" = 0 ] || { echo "run with sudo"; exit 1; }
@@ -130,6 +181,7 @@ show() {
     echo "the service: $(systemctl is-active remotemand.service 2>/dev/null || true), $(systemctl is-enabled remotemand.service 2>/dev/null || true)"
     [ -x "$LIB/remotemand" ] && "$LIB/remotemand" ctl status 2>&1 | sed 's/^/  /'
     echo "$U's agent: $(as_user systemctl --user is-active remoteman-agent.service 2>/dev/null || true); the old user service: $(as_user systemctl --user is-active remoteman-host.service 2>/dev/null || true)"
+    show_uhid
     journalctl -u remotemand.service -n 6 --no-pager -o cat 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g; s/^/  /'
 }
 
@@ -156,6 +208,9 @@ install)
         exit 1 ;;
     esac
     place "$how"
+    if [ -z "$DEST" ] && command -v modprobe >/dev/null 2>&1; then
+        modprobe uhid 2>/dev/null || true
+    fi
     # The key and the paired devices of the host that ran as the user, the first time only.
     install -d -m 700 "$STATE"
     if [ ! -e "$STATE/host" ] && [ -d "$HOME_/.local/state/remoteman/host" ]; then
@@ -202,13 +257,7 @@ remove)
     firewall deny
     # The login screen's agent under greetd, if one runs (the daemon started it).
     systemctl stop remoteman-login-screen.service 2>/dev/null || true
-    rm -f "$WANTS/remoteman-agent.service" "$AGENT" "$UNIT" "$DESKTOP_FILE"
-    rmdir "$WANTS" 2>/dev/null || true
-    for w in $PLASMA_WANTS; do
-        rm -f "$w/remoteman-agent.service"
-        rmdir "$w" 2>/dev/null || true
-    done
-    rm -rf "$LIB"
+    unplace
     systemctl daemon-reload
     as_user systemctl --user daemon-reload
     # Back to the host that runs as the user, if it is installed.

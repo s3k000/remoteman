@@ -132,6 +132,7 @@ install -Dm755 "$src/scripts/install-daemon.sh" "$h/usr/lib/remoteman/install-da
 echo "$version" > "$h/usr/lib/remoteman/version"
 mkdir -p "$h/usr/share/remoteman"
 cp -r "$src/packaging/systemd" "$h/usr/share/remoteman/systemd"
+install -Dm644 "$src/packaging/modules-load.d/remoteman-uhid.conf" "$h/usr/share/remoteman/modules-load.d/remoteman-uhid.conf"
 install -Dm644 "$linux/dev.remoteman.Host.desktop" "$h/usr/share/applications/dev.remoteman.Host.desktop"
 install -Dm644 "$linux/dev.remoteman.Host.svg" "$h/usr/share/icons/hicolor/scalable/apps/dev.remoteman.Host.svg"
 for icon in "" -connected -paused -failed; do install -Dm644 "$linux/dev.remoteman.Host$icon-symbolic.svg" "$h/usr/share/icons/hicolor/symbolic/apps/dev.remoteman.Host$icon-symbolic.svg"; done

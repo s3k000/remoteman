@@ -39,6 +39,7 @@ mod gdm;
 mod greetd;
 mod plasma;
 mod standin;
+mod uhid;
 mod updater;
 mod users;
 

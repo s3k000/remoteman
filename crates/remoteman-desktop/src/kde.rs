@@ -26,7 +26,8 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -130,6 +131,8 @@ pub struct VirtualDisplay {
     /// The computer's own screens as they were before the monitor was made.
     before: Arc<Vec<Output>>,
     geometry: Arc<Mutex<Geometry>>,
+    /// Whether this monitor is currently the only enabled output and positioned at `(0, 0)`.
+    single_output_at_origin: Arc<AtomicBool>,
     /// The scale the client asked for, set once the monitor is there.
     want_scale: Arc<Mutex<f64>>,
     /// The PipeWire node carrying the monitor's picture.
@@ -274,7 +277,21 @@ impl VirtualDisplay {
             }
         };
         let portal = Proxy::new(&conn, PORTAL, PORTAL_PATH, REMOTE).await?;
-        Ok(Self { conn, session, portal, eis, output, before: Arc::new(before), geometry: Arc::default(), want_scale: Arc::new(Mutex::new(1.0)), node, mirrored, clipboard })
+        let initial_scale = mirrored.map_or(1.0, |m| m.scale as f64);
+        Ok(Self {
+            conn,
+            session,
+            portal,
+            eis,
+            output,
+            before: Arc::new(before),
+            geometry: Arc::default(),
+            single_output_at_origin: Arc::new(AtomicBool::new(false)),
+            want_scale: Arc::new(Mutex::new(initial_scale)),
+            node,
+            mirrored,
+            clipboard,
+        })
     }
 
     /// Put this display where the client wants it among the computer's own: beside them, as
@@ -335,7 +352,15 @@ impl VirtualDisplay {
     }
 
     fn place_at(&self, placement: Placement, side: Side) -> impl Future<Output = Result<()>> + Send + 'static {
-        let (output, geometry, scale, before, mirrored) = (self.output.clone(), self.geometry.clone(), *self.want_scale.lock().unwrap(), self.before.clone(), self.mirrored.is_some());
+        let (output, geometry, single_output_at_origin, want_scale, scale, before, mirrored) = (
+            self.output.clone(),
+            self.geometry.clone(),
+            self.single_output_at_origin.clone(),
+            self.want_scale.clone(),
+            *self.want_scale.lock().unwrap(),
+            self.before.clone(),
+            self.mirrored.is_some(),
+        );
         async move {
             let result = if mirrored { Ok(()) } else { place_once(&output, &before, placement, side, scale).await };
             let result = match result {
@@ -346,10 +371,14 @@ impl VirtualDisplay {
                 }
             };
             // Wherever it ended up, input goes there.
-            if let Ok(outputs) = outputs().await
-                && let Some(o) = outputs.iter().find(|o| o.name == output)
-            {
-                *geometry.lock().unwrap() = Geometry { x: o.x as f64, y: o.y as f64 };
+            if let Ok(outputs) = outputs().await {
+                if let Some(o) = outputs.iter().find(|o| o.name == output) {
+                    *geometry.lock().unwrap() = Geometry { x: o.x as f64, y: o.y as f64 };
+                    if mirrored {
+                        *want_scale.lock().unwrap() = o.scale;
+                    }
+                }
+                single_output_at_origin.store(is_single_output_at_origin(&outputs, &output), Ordering::Relaxed);
             }
             result
         }
@@ -358,6 +387,82 @@ impl VirtualDisplay {
     /// Whether this session is connected to KWin's EIS input server.
     pub fn has_eis(&self) -> bool {
         self.eis.is_some()
+    }
+
+    /// Current display layout metadata used by the input router.
+    pub fn layout_info(&self) -> crate::LayoutInfo {
+        crate::LayoutInfo {
+            backend_name: kde_backend_name(self.has_eis()),
+            single_output_at_origin: self.single_output_at_origin.load(Ordering::Relaxed),
+            output_name: Some(self.output.clone()),
+            scale: *self.want_scale.lock().unwrap() as f32,
+        }
+    }
+
+    /// Bind a UHID input device (matched by its sysfs `device/uniq` attribute) to this display's
+    /// KWin output via `org.kde.KWin.InputDevice.outputName`.
+    /// Returns `Ok(true)` when KWin accepts the property update, or `Ok(false)` gracefully if the
+    /// device is not enumerated in sysfs or KWin does not support setting `outputName`.
+    pub fn bind_input_device_output(&self, uniq: String) -> impl Future<Output = Result<bool>> + Send + 'static {
+        let (conn, output) = (self.conn.clone(), self.output.clone());
+        async move {
+            let uniq = uniq.trim().to_owned();
+            if uniq.is_empty() {
+                tracing::debug!(%output, "empty UHID uniq; skipping KWin output binding");
+                return Ok(false);
+            }
+            const MAX_RETRIES: usize = 10;
+            const RETRY_DELAY: Duration = Duration::from_millis(50);
+            let mut last_sysname: Option<String> = None;
+            let mut last_err: Option<zbus::Error> = None;
+            for attempt in 0..=MAX_RETRIES {
+                let sysname = match last_sysname.clone() {
+                    Some(s) => Some(s),
+                    None => find_input_sysname_by_uniq_in(Path::new("/sys/class/input"), &uniq),
+                };
+                if let Some(sysname) = sysname {
+                    last_sysname = Some(sysname.clone());
+                    let path = format!("/org/kde/KWin/InputDevice/{sysname}");
+                    match conn
+                        .call_method(
+                            Some("org.kde.KWin"),
+                            path.as_str(),
+                            Some("org.freedesktop.DBus.Properties"),
+                            "Set",
+                            &("org.kde.KWin.InputDevice", "outputName", Value::from(output.as_str())),
+                        )
+                        .await
+                    {
+                        Ok(_) => {
+                            tracing::debug!(%sysname, %uniq, %output, "bound KWin input device to output");
+                            return Ok(true);
+                        }
+                        Err(e) => {
+                            let unknown_object = matches!(
+                                &e,
+                                zbus::Error::MethodError(name, _, _) if name.as_str() == "org.freedesktop.DBus.Error.UnknownObject"
+                            );
+                            if unknown_object && attempt < MAX_RETRIES {
+                                last_err = Some(e);
+                                tokio::time::sleep(RETRY_DELAY).await;
+                                continue;
+                            }
+                            tracing::warn!(%sysname, %uniq, %output, error = %e, "KWin did not accept outputName binding for UHID input device");
+                            return Ok(false);
+                        }
+                    }
+                }
+                if attempt < MAX_RETRIES {
+                    tokio::time::sleep(RETRY_DELAY).await;
+                }
+            }
+            if let Some(sysname) = last_sysname {
+                tracing::warn!(%sysname, %uniq, %output, error = ?last_err, "KWin did not expose UHID input device on D-Bus in time");
+            } else {
+                tracing::warn!(%uniq, %output, "UHID input device not found under /sys/class/input");
+            }
+            Ok(false)
+        }
     }
 
     /// Put one input event into KWin synchronously over EIS (or drop ignored events) with zero
@@ -559,6 +664,46 @@ impl VirtualDisplay {
             tracing::warn!(output = %self.output, "the virtual monitor was still listed 3 s after its session was closed");
         }
     }
+}
+
+fn kde_backend_name(has_eis: bool) -> &'static str {
+    if has_eis { "eis" } else { "kde-portal" }
+}
+
+/// Whether `output_name` is the only enabled output in `outputs` and sits at `(0, 0)`.
+fn is_single_output_at_origin(outputs: &[Output], output_name: &str) -> bool {
+    let enabled_count = outputs.iter().filter(|o| o.enabled).count();
+    outputs.iter().find(|o| o.name == output_name).is_some_and(|o| o.enabled && enabled_count == 1 && o.x == 0 && o.y == 0)
+}
+
+/// Scan `dir` (normally `/sys/class/input`) for an `event*` node whose `device/uniq` attribute
+/// matches `uniq` (trimmed), returning its sysname (e.g. `"event7"`).
+pub fn find_input_sysname_by_uniq_in(dir: &Path, uniq: &str) -> Option<String> {
+    let uniq = uniq.trim();
+    if uniq.is_empty() {
+        return None;
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut matches: Vec<(u32, String)> = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        let Some(num) = name
+            .strip_prefix("event")
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let uniq_path = entry.path().join("device").join("uniq");
+        let Ok(contents) = std::fs::read_to_string(uniq_path) else {
+            continue;
+        };
+        if contents.trim() == uniq {
+            matches.push((num, name));
+        }
+    }
+    matches.sort_by_key(|(num, _)| *num);
+    matches.into_iter().next().map(|(_, name)| name)
 }
 
 /// One monitor as KScreen lists it.
@@ -788,5 +933,92 @@ mod tests {
         assert_eq!(linux_button(Button::Middle), 0x112);
         assert_eq!(linux_button(Button::Back), 0x113);
         assert_eq!(linux_button(Button::Forward), 0x114);
+    }
+
+    #[test]
+    fn kde_backend_name_matches_eis_availability() {
+        assert_eq!(kde_backend_name(true), "eis");
+        assert_eq!(kde_backend_name(false), "kde-portal");
+    }
+
+    #[test]
+    fn single_output_at_origin_checks_enabled_count_and_origin() {
+        let virt = "Virtual-virtual-xdp-kde-dev.remoteman.Host";
+
+        // Sole enabled output at (0, 0) while physical monitor is disabled: true.
+        let only_at_origin = parse_outputs(&serde_json::json!({ "outputs": [
+            { "id": 1, "name": "HDMI-A-1", "enabled": false, "pos": { "x": 0, "y": 0 }, "scale": 1, "currentModeId": "1", "modes": [] },
+            { "id": 2, "name": virt, "enabled": true, "pos": { "x": 0, "y": 0 }, "scale": 1.5, "currentModeId": "1", "modes": [] },
+        ]}));
+        assert!(is_single_output_at_origin(&only_at_origin, virt));
+
+        // Two enabled outputs even when ours is at (0, 0): false.
+        let two_enabled = parse_outputs(&serde_json::json!({ "outputs": [
+            { "id": 1, "name": "HDMI-A-1", "enabled": true, "pos": { "x": 1920, "y": 0 }, "scale": 1, "currentModeId": "1", "modes": [] },
+            { "id": 2, "name": virt, "enabled": true, "pos": { "x": 0, "y": 0 }, "scale": 1, "currentModeId": "1", "modes": [] },
+        ]}));
+        assert!(!is_single_output_at_origin(&two_enabled, virt));
+
+        // Single enabled output shifted off origin: false.
+        let shifted_x = parse_outputs(&serde_json::json!({ "outputs": [
+            { "id": 2, "name": virt, "enabled": true, "pos": { "x": 1920, "y": 0 }, "scale": 1, "currentModeId": "1", "modes": [] },
+        ]}));
+        assert!(!is_single_output_at_origin(&shifted_x, virt));
+
+        let shifted_y = parse_outputs(&serde_json::json!({ "outputs": [
+            { "id": 2, "name": virt, "enabled": true, "pos": { "x": 0, "y": 1080 }, "scale": 1, "currentModeId": "1", "modes": [] },
+        ]}));
+        assert!(!is_single_output_at_origin(&shifted_y, virt));
+
+        // Target disabled while another monitor is enabled: false.
+        let target_disabled = parse_outputs(&serde_json::json!({ "outputs": [
+            { "id": 1, "name": "HDMI-A-1", "enabled": true, "pos": { "x": 0, "y": 0 }, "scale": 1, "currentModeId": "1", "modes": [] },
+            { "id": 2, "name": virt, "enabled": false, "pos": { "x": 0, "y": 0 }, "scale": 1, "currentModeId": "1", "modes": [] },
+        ]}));
+        assert!(!is_single_output_at_origin(&target_disabled, virt));
+
+        // Missing target or empty list: false.
+        assert!(!is_single_output_at_origin(&only_at_origin, "DP-99"));
+        assert!(!is_single_output_at_origin(&[], virt));
+    }
+
+    #[test]
+    fn find_input_sysname_by_uniq_scans_temp_sysfs_dir() {
+        let base = std::env::temp_dir().join(format!("remoteman-kde-sysfs-test-{}-{}", std::process::id(), token()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let write_node = |node: &str, uniq: Option<&str>| {
+            let dev = base.join(node).join("device");
+            std::fs::create_dir_all(&dev).unwrap();
+            if let Some(u) = uniq {
+                std::fs::write(dev.join("uniq"), u).unwrap();
+            }
+        };
+
+        // Non-event nodes and malformed names must be ignored even if their uniq matches.
+        write_node("input0", Some("rm-uhid-s1-abs-pointer\n"));
+        write_node("mouse0", Some("rm-uhid-s1-abs-pointer\n"));
+        write_node("event", Some("rm-uhid-s1-abs-pointer\n"));
+        write_node("event+1", Some("rm-uhid-s1-abs-pointer\n"));
+        write_node("eventfoo", Some("rm-uhid-s1-abs-pointer\n"));
+        // Event nodes with missing, empty, or different uniq.
+        write_node("event0", None);
+        write_node("event1", Some("\n"));
+        write_node("event3", Some("rm-uhid-s1-mouse\n"));
+        // Matching nodes (verify numeric sorting picks event2 before event12).
+        write_node("event12", Some("rm-uhid-s1-abs-pointer\n"));
+        write_node("event2", Some("  rm-uhid-s1-abs-pointer \n"));
+
+        assert_eq!(find_input_sysname_by_uniq_in(&base, "rm-uhid-s1-abs-pointer").as_deref(), Some("event2"));
+        assert_eq!(find_input_sysname_by_uniq_in(&base, "rm-uhid-s1-mouse").as_deref(), Some("event3"));
+        assert_eq!(find_input_sysname_by_uniq_in(&base, "rm-uhid-missing"), None);
+        // Empty or whitespace uniq never matches empty sysfs uniq files.
+        assert_eq!(find_input_sysname_by_uniq_in(&base, ""), None);
+        assert_eq!(find_input_sysname_by_uniq_in(&base, "   "), None);
+        // Non-existent directory returns None cleanly.
+        assert_eq!(find_input_sysname_by_uniq_in(&base.join("missing"), "rm-uhid-s1-mouse"), None);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

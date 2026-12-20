@@ -41,7 +41,8 @@ pub trait InputBackend: Send + 'static {
     /// Also drain held keys and buttons at shutdown for a backend that
     /// otherwise sleeps indefinitely between input calls.
     fn release_on_disconnect(&self) -> bool { false }
-    /// An explicit withdrawal of the lead's grant also applies while idle.
+    /// An explicit withdrawal of the lead's grant also applies while idle (for supervised hosts
+    /// and backends with `release_on_disconnect`).
     fn revoke_input(&mut self) {}
     /// Host-initiated cleanup after revocation or disconnect, with no client input stamp.
     fn release_input(&mut self, _up: Event) {}
@@ -294,11 +295,19 @@ pub(crate) enum Work {
 }
 
 impl Work {
-    fn run(self, backend: &mut dyn InputBackend, held: &mut Held, fenced: Option<(&Gate, Duration)>) {
+    fn run(
+        self,
+        backend: &mut dyn InputBackend,
+        held: &mut Held,
+        supervised: bool,
+        fenced: Option<(&Gate, Duration)>,
+    ) {
         let mut input = match self {
             Self::Input(input) => input,
-            Self::ReleaseInput(owner, revoke) => {
-                if revoke { backend.revoke_input(); }
+            Self::ReleaseInput(owner, lead_revoked) => {
+                if lead_revoked && (supervised || backend.release_on_disconnect()) {
+                    backend.revoke_input();
+                }
                 return held.release(&owner, backend);
             }
             Self::EndJoinedInput(owner) => return held.end_device(&owner, backend),
@@ -581,8 +590,8 @@ impl State {
         // The client's own up will be filtered. Run cleanup at this FIFO
         // position even if input is enabled again before the worker resumes.
         if let Some(tx) = &route.worker {
-            let withdraw = self.supervised_input && owner == route.lead.fingerprint;
-            route.enqueue(tx, Work::ReleaseInput(owner.to_owned(), withdraw));
+            let lead_revoked = owner == route.lead.fingerprint;
+            route.enqueue(tx, Work::ReleaseInput(owner.to_owned(), lead_revoked));
         } else {
             let _ = calls.send(Call::ReleaseInput(owner.to_owned()));
         }
@@ -684,7 +693,7 @@ impl Worker {
         let mut held = Held::default();
         let Some(interval) = backend.maintenance_interval() else {
             while let Ok(work) = rx.recv() {
-                work.run(&mut *backend, &mut held, None);
+                work.run(&mut *backend, &mut held, lead.state.supervised_input, None);
             }
             if lead.state.supervised_input || backend.release_on_disconnect() {
                 held.release_all(&mut *backend);
@@ -706,7 +715,7 @@ impl Worker {
                 continue;
             }
             match rx.recv_timeout(wait) {
-                Ok(work) => work.run(&mut *backend, &mut held, fenced),
+                Ok(work) => work.run(&mut *backend, &mut held, lead.state.supervised_input, fenced),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }

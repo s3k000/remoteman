@@ -263,6 +263,22 @@ pub trait HostHandler: Send + 'static {
     fn rtt_us(&mut self, _rtt_us: u64) {}
     /// Client display Vsync-phase feedback (`VsyncDatagram`) for capture-phase locking.
     fn vsync_phase(&mut self, _phase: VsyncDatagram) {}
+    /// Provides a non-blocking handle to request privileged `/dev/uhid` FDs from `remotemand`.
+    #[cfg(unix)]
+    fn attach_uhid_requester(&mut self, _requester: crate::relay::UhidRequester) {}
+    /// Called immediately after `Accepted` / `AcceptedFast` has been written to `remotemand`
+    /// (so the daemon now considers this agent `st.current`). Safe place to trigger `RequestUhid`.
+    #[cfg(unix)]
+    fn accepted(&mut self) {}
+    /// Delivers `/dev/uhid` FDs granted by `remotemand` for `roles` (ordered canonically).
+    #[cfg(unix)]
+    fn uhid_granted(&mut self, _roles: u8, _fds: Vec<std::os::fd::OwnedFd>) {}
+    /// Reports that `remotemand` denied or failed a `/dev/uhid` request.
+    #[cfg(unix)]
+    fn uhid_denied(&mut self, _reason: String) {}
+    /// Called when `remotemand` revokes input permission mid-session (`ToAgent::RevokeInput`).
+    #[cfg(unix)]
+    fn revoke_uhid(&mut self) {}
 }
 
 /// One encoded frame on its way to the client.

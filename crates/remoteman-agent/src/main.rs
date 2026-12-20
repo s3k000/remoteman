@@ -1,7 +1,7 @@
 //! `remoteman-agent`: the Linux host's part inside a GNOME session.
 //!
-//!     remoteman-agent [--listen ADDR:PORT] [--pair] [--state DIR] [--bitrate MBIT]
-//!     remoteman-agent --daemon [--socket PATH] [--bitrate MBIT]
+//!     remoteman-agent [--listen ADDR:PORT] [--pair] [--state DIR] [--bitrate MBIT] [--input-backend auto|uhid|uhid-full|eis]
+//!     remoteman-agent --daemon [--socket PATH] [--bitrate MBIT] [--input-backend auto|uhid|uhid-full|eis]
 //!
 //! While a device has the sound on, its speaker is the desktop's output, and the output chosen
 //! before comes back afterwards; `--keep-output` leaves the output alone.
@@ -17,9 +17,11 @@
 mod control;
 mod gamepad;
 mod gpu;
+mod input_timing;
 mod pam;
 mod pipeline;
 mod session;
+mod uhid_router;
 mod volume;
 
 use std::net::SocketAddr;
@@ -48,6 +50,7 @@ fn main() -> Result<()> {
     let (mut allow_files, mut allow_clipboard) = (false, false);
     let mut control_at = None::<PathBuf>;
     let mut take_output = true;
+    let mut input_backend_cli = None::<remoteman_uhid::InputBackendMode>;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut value = || args.next().with_context(|| format!("{a} needs a value"));
@@ -88,6 +91,13 @@ fn main() -> Result<()> {
             "--advertise" => advertise = Some(true),
             "--no-advertise" => advertise = Some(false),
             "--advertise-as" => advertise_as = Some(value()?),
+            "--input-backend" => {
+                let v = value()?;
+                input_backend_cli = Some(
+                    remoteman_uhid::InputBackendMode::parse(&v)
+                        .context("--input-backend auto|uhid|uhid-full|eis")?,
+                );
+            }
             // For tests: lose one video packet in this many.
             "--test-drop-one-in" => drop_one_in = Some(value()?.parse().context("--test-drop-one-in N")?),
             other => anyhow::bail!("unknown option {other}"),
@@ -99,6 +109,26 @@ fn main() -> Result<()> {
     allowed.files.store(allow_files || saved.files, std::sync::atomic::Ordering::Relaxed);
     allowed.clipboard.store(allow_clipboard || saved.clipboard, std::sync::atomic::Ordering::Relaxed);
     allowed.unlock.store(saved.unlock, std::sync::atomic::Ordering::Relaxed);
+    let env_input_backend = if input_backend_cli.is_none() {
+        match std::env::var("RM_INPUT_BACKEND") {
+            Ok(v) => Some(v),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                tracing::warn!("invalid RM_INPUT_BACKEND (non-UTF-8); expected auto|uhid|uhid-full|eis, falling back");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let input_backend = control::resolve_input_backend(
+        input_backend_cli,
+        env_input_backend.as_deref(),
+        Some(saved.input_backend),
+    );
+    allowed.set_input_backend_mode(input_backend);
+    allowed.input_status.set_requested(input_backend);
+    tracing::debug!(input_backend = %allowed.input_backend_mode(), "configured input backend mode");
     gpu::set_choice(saved.graphics == "integrated");
     let features = control::features(&allowed);
     if daemon {

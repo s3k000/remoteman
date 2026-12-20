@@ -16,6 +16,7 @@
 //! - There is no virtual touchscreen: the first finger is the pointer's left button.
 
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -53,6 +54,8 @@ pub struct VirtualDisplay {
     input: Mutex<Input>,
     /// The computer's own monitors as they were before this one was made.
     before: Arc<Vec<Monitor>>,
+    /// Whether this monitor is currently the only enabled output and positioned at `(0, 0)`.
+    single_output_at_origin: Arc<AtomicBool>,
     /// The scale the client asked for.
     want_scale: Arc<Mutex<f64>>,
     /// Not a monitor of the client's own but the computer's main one, as it is.
@@ -128,12 +131,38 @@ impl VirtualDisplay {
                 return Err(e);
             }
         };
-        Ok(Self { output, input: Mutex::new(input), before: Arc::new(before), want_scale: Arc::new(Mutex::new(1.0)), mirrored, made, others_off: Arc::default() })
+        let initial_scale = mirrored.map_or(1.0, |m| m.scale as f64);
+        Ok(Self {
+            output,
+            input: Mutex::new(input),
+            before: Arc::new(before),
+            single_output_at_origin: Arc::new(AtomicBool::new(false)),
+            want_scale: Arc::new(Mutex::new(initial_scale)),
+            mirrored,
+            made,
+            others_off: Arc::default(),
+        })
+    }
+
+    /// Current display layout metadata used by the input router.
+    pub fn layout_info(&self) -> crate::LayoutInfo {
+        crate::LayoutInfo {
+            backend_name: "wlroots",
+            single_output_at_origin: self.single_output_at_origin.load(Ordering::Relaxed),
+            output_name: Some(self.output.clone()),
+            scale: *self.want_scale.lock().unwrap() as f32,
+        }
     }
 
     /// Give the monitor the client's size, refresh rate and scale, before capture starts.
     pub async fn prepare(&self, width: u32, height: u32, scale: f32, refresh: u32) -> Result<()> {
         if self.mirrored.is_some() {
+            if let Ok(list) = hyprland::monitors().await {
+                self.single_output_at_origin.store(is_single_output_at_origin(&list, &self.output), Ordering::Relaxed);
+                if let Some(m) = list.iter().find(|m| m.name == self.output) {
+                    *self.want_scale.lock().unwrap() = m.scale;
+                }
+            }
             return Ok(());
         }
         let wanted = (width as i32, height as i32);
@@ -156,6 +185,9 @@ impl VirtualDisplay {
                     tracing::warn!(asked = scale, got = now.scale, "Hyprland chose another scale for the display");
                     *self.want_scale.lock().unwrap() = now.scale;
                 }
+                if let Ok(list) = hyprland::monitors().await {
+                    self.single_output_at_origin.store(is_single_output_at_origin(&list, &self.output), Ordering::Relaxed);
+                }
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -174,37 +206,56 @@ impl VirtualDisplay {
     }
 
     fn place_at(&self, placement: Placement, side: Side) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
-        let (output, before, mirrored, others_off) = (self.output.clone(), self.before.clone(), self.mirrored.is_some(), self.others_off.clone());
+        let (output, before, mirrored, others_off, single_output_at_origin, want_scale) = (
+            self.output.clone(),
+            self.before.clone(),
+            self.mirrored.is_some(),
+            self.others_off.clone(),
+            self.single_output_at_origin.clone(),
+            self.want_scale.clone(),
+        );
         async move {
-            if mirrored {
-                return Ok(());
-            }
-            let ours = hyprland::wait_for(&output).await?;
-            let rule = |at| Rule::On { mode: (ours.pixels.0, ours.pixels.1, ours.refresh), at, scale: ours.scale };
-            let list = hyprland::monitors().await?;
-            // Still there, and not ours.
-            let rest: Vec<&Monitor> = before.iter().filter(|b| b.name != output && list.iter().any(|m| m.name == b.name)).collect();
-            // Two monitors on the same place, even for a moment, is a layout Hyprland puts an
-            // error up on the screen for. So the others go off before ours takes the origin, and
-            // ours moves beside them before they come back.
-            if placement == Placement::Only {
-                for m in &rest {
-                    hyprland::set(&m.name, &Rule::Off).await?;
+            let result: Result<()> = async {
+                if mirrored {
+                    return Ok(());
                 }
-                *others_off.lock().unwrap() = true;
-                hyprland::set(&output, &rule((0, 0))).await?;
-                return hyprland::focus(&output).await;
+                let ours = hyprland::wait_for(&output).await?;
+                let rule = |at| Rule::On { mode: (ours.pixels.0, ours.pixels.1, ours.refresh), at, scale: ours.scale };
+                let list = hyprland::monitors().await?;
+                // Still there, and not ours.
+                let rest: Vec<&Monitor> = before.iter().filter(|b| b.name != output && list.iter().any(|m| m.name == b.name)).collect();
+                // Two monitors on the same place, even for a moment, is a layout Hyprland puts an
+                // error up on the screen for. So the others go off before ours takes the origin, and
+                // ours moves beside them before they come back.
+                if placement == Placement::Only {
+                    for m in &rest {
+                        hyprland::set(&m.name, &Rule::Off).await?;
+                    }
+                    *others_off.lock().unwrap() = true;
+                    hyprland::set(&output, &rule((0, 0))).await?;
+                    return hyprland::focus(&output).await;
+                }
+                hyprland::set(&output, &rule(beside(&rest, side, ours.logical()))).await?;
+                if std::mem::take(&mut *others_off.lock().unwrap()) {
+                    put_back(&before, &output).await;
+                }
+                // Hyprland has no main monitor; the client's gets the focus, so what opens next
+                // opens there.
+                if placement == Placement::Main {
+                    hyprland::focus(&output).await?;
+                }
+                Ok(())
             }
-            hyprland::set(&output, &rule(beside(&rest, side, ours.logical()))).await?;
-            if std::mem::take(&mut *others_off.lock().unwrap()) {
-                put_back(&before, &output).await;
+            .await;
+            if let Ok(list) = hyprland::monitors().await {
+                single_output_at_origin.store(is_single_output_at_origin(&list, &output), Ordering::Relaxed);
+                if mirrored
+                    && let Some(m) = list.iter().find(|m| m.name == output)
+                {
+                    *want_scale.lock().unwrap() = m.scale;
+                }
             }
-            // Hyprland has no main monitor; the client's gets the focus, so what opens next
-            // opens there.
-            if placement == Placement::Main {
-                hyprland::focus(&output).await?;
-            }
-            Ok(())
+            result
         }
     }
 
@@ -266,6 +317,12 @@ impl VirtualDisplay {
             }
         }
     }
+}
+
+/// Whether `output_name` is the only enabled monitor in `monitors` and sits at `(0, 0)`.
+fn is_single_output_at_origin(monitors: &[Monitor], output_name: &str) -> bool {
+    let enabled_count = monitors.iter().filter(|m| !m.disabled).count();
+    monitors.iter().find(|m| m.name == output_name).is_some_and(|m| !m.disabled && enabled_count == 1 && m.x == 0 && m.y == 0)
 }
 
 /// Where a monitor of logical size `(w, h)` goes on `side` of `rest` (the computer's own, where
@@ -618,5 +675,23 @@ mod tests {
         for button in [Button::Left, Button::Right, Button::Middle, Button::Back, Button::Forward] {
             assert_eq!(0x110 + button_index(button) as u32, crate::kde::linux_button(button));
         }
+    }
+
+    #[test]
+    fn single_output_at_origin_checks_enabled_monitors_and_origin() {
+        let mut disabled_phys = monitor("DP-1", (1920, 1080), (0, 0), 1.0);
+        disabled_phys.disabled = true;
+        let ours_origin = monitor("remoteman-1-1", (2560, 1440), (0, 0), 1.25);
+        let mut ours_disabled = ours_origin.clone();
+        ours_disabled.disabled = true;
+        let ours_shifted = monitor("remoteman-1-1", (2560, 1440), (1920, 0), 1.25);
+        let phys_enabled = monitor("DP-1", (1920, 1080), (1920, 0), 1.0);
+
+        assert!(is_single_output_at_origin(std::slice::from_ref(&ours_origin), "remoteman-1-1"));
+        assert!(is_single_output_at_origin(&[disabled_phys, ours_origin.clone()], "remoteman-1-1"));
+        assert!(!is_single_output_at_origin(&[ours_origin.clone(), phys_enabled.clone()], "remoteman-1-1"));
+        assert!(!is_single_output_at_origin(&[ours_shifted], "remoteman-1-1"));
+        assert!(!is_single_output_at_origin(&[ours_disabled, phys_enabled], "remoteman-1-1"));
+        assert!(!is_single_output_at_origin(&[ours_origin], "other"));
     }
 }

@@ -62,6 +62,8 @@ struct Agent {
     features: Vec<String>,
     /// Whether this agent advertised `relay::WAN_IPC` (understands `0x1B..=0x1F` and fast-socket media).
     has_wan_ipc: bool,
+    /// Whether this agent advertised `relay::UHID_IPC` (understands `RequestUhid`/`UhidGranted`/`UhidDenied`).
+    has_uhid_ipc: bool,
     /// Answers still to come from it for clients that have gone since it was asked. An agent
     /// answers every `Client` it is sent, in order, so that many answers are nobody's.
     owed: u32,
@@ -249,6 +251,13 @@ struct State {
     client: Option<ClientInfo>,
     /// Whose that client's device is (see `users.rs`).
     client_user: Option<u32>,
+    /// Whether the connected client is currently on a login screen (GDM, Plasma Login, or greetd).
+    on_login_screen: bool,
+    /// Number of `/dev/uhid` FD grants issued during the current client session.
+    uhid_grants: u8,
+    /// Test-only override for Plasma/greetd greeter UID when no login manager is connected.
+    #[cfg(test)]
+    test_greeter_uid: Option<u32>,
     /// The agent the next client goes to, if it was said.
     preferred: Option<u32>,
     /// The client's last word on each feature (sound on, microphone on, ...), for telling an
@@ -310,6 +319,12 @@ enum Follow {
     Plasma(u32),
 }
 
+#[cfg(test)]
+type UhidOpener = Arc<dyn Fn(u8) -> Result<Vec<std::os::fd::OwnedFd>, String> + Send + Sync>;
+
+#[cfg(test)]
+type Seat0Verifier = Arc<dyn Fn(u32) -> Result<(), &'static str> + Send + Sync>;
+
 pub struct Shared {
     /// Held while a frame goes to the client and while the agent in charge changes.
     sending: Mutex<()>,
@@ -329,11 +344,19 @@ pub struct Shared {
     /// out to be people (`--users`).
     people: Vec<u32>,
     login: Option<Login>,
+    /// Fallback lightweight tokio runtime for `logind` seat0 verification when `login` is `None`.
+    uhid_runtime: Mutex<Option<tokio::runtime::Runtime>>,
     /// Default bitrate ceiling (bits/sec) reported to `remoteman-core`'s rate controller.
     default_bitrate: AtomicU32,
     /// The listening side, once it is up: the trust list and the client's connection.
     /// Not held: the daemon's main thread is the one that stops it.
     host: std::sync::OnceLock<std::sync::Weak<remoteman_core::host::Host>>,
+    /// Test-only hook replacing `/dev/uhid` opening in unit tests.
+    #[cfg(test)]
+    uhid_opener: Mutex<Option<UhidOpener>>,
+    /// Test-only hook replacing `logind` seat0 session verification in unit tests.
+    #[cfg(test)]
+    seat0_verifier: Mutex<Option<Seat0Verifier>>,
 }
 
 impl Shared {
@@ -342,7 +365,24 @@ impl Shared {
         let users = Users::load(state, owner.as_ref().map(|o| o.1));
         // SAFETY: no arguments, no state.
         let euid = unsafe { libc::geteuid() };
-        Arc::new(Self { sending: Mutex::new(()), routing: Mutex::new(()), state: Mutex::default(), owner, users, pairing: Mutex::default(), euid, people, login, default_bitrate: AtomicU32::new(DEFAULT_BITRATE), host: Default::default() })
+        Arc::new(Self {
+            sending: Mutex::new(()),
+            routing: Mutex::new(()),
+            state: Mutex::default(),
+            owner,
+            users,
+            pairing: Mutex::default(),
+            euid,
+            people,
+            login,
+            uhid_runtime: Mutex::default(),
+            default_bitrate: AtomicU32::new(DEFAULT_BITRATE),
+            host: Default::default(),
+            #[cfg(test)]
+            uhid_opener: Mutex::default(),
+            #[cfg(test)]
+            seat0_verifier: Mutex::default(),
+        })
     }
 
     pub fn set_default_bitrate(&self, bitrate: u32) {
@@ -351,6 +391,70 @@ impl Shared {
 
     fn host(&self) -> Option<Arc<remoteman_core::host::Host>> {
         self.host.get().and_then(|h| h.upgrade())
+    }
+
+    fn greeter_uid(&self, st: &State) -> Option<u32> {
+        let _ = st;
+        #[cfg(test)]
+        if let Some(uid) = st.test_greeter_uid {
+            return Some(uid);
+        }
+        match &self.login {
+            Some(Login { way: Way::Plasma(plasma), .. }) => Some(plasma.greeter_uid),
+            _ => None,
+        }
+    }
+
+    /// Whether the connected client identified by `fingerprint` currently holds `"input"` permission.
+    ///
+    /// Fails closed if `Host` is absent in production or has already been dropped; headless broker
+    /// unit tests that do not attach a `Host` inherit the default (`input = true`).
+    fn input_permitted(&self, fingerprint: &str) -> bool {
+        match self.host.get() {
+            Some(weak) => weak.upgrade().is_some_and(|host| host.permissions(fingerprint).input),
+            None => cfg!(test),
+        }
+    }
+
+    fn open_uhid_fds(&self, roles: u8) -> Result<Vec<std::os::fd::OwnedFd>, String> {
+        #[cfg(test)]
+        if let Some(opener) = self.uhid_opener.lock().unwrap().clone() {
+            return opener(roles);
+        }
+        crate::uhid::open_fds(roles)
+    }
+
+    #[cfg_attr(test, allow(dead_code))]
+    fn run_seat0_verify(&self, uid: u32) -> Result<(), &'static str> {
+        if let Some(login) = &self.login {
+            return login.runtime.block_on(crate::uhid::verify_active_unlocked_seat0_session(uid));
+        }
+        let mut rt_guard = self.uhid_runtime.lock().unwrap();
+        let rt = match rt_guard.as_mut() {
+            Some(rt) => rt,
+            None => {
+                let Ok(built) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+                    return Err(crate::uhid::ERR_NO_ACTIVE_UNLOCKED_SEAT0);
+                };
+                rt_guard.insert(built)
+            }
+        };
+        rt.block_on(crate::uhid::verify_active_unlocked_seat0_session(uid))
+    }
+
+    fn verify_seat0_session(&self, uid: u32) -> Result<(), &'static str> {
+        #[cfg(test)]
+        {
+            if let Some(verifier) = self.seat0_verifier.lock().unwrap().clone() {
+                return verifier(uid);
+            }
+            let _ = uid;
+            return Ok(());
+        }
+        #[cfg(not(test))]
+        {
+            self.run_seat0_verify(uid)
+        }
     }
 
     fn input(&self) -> Option<Arc<InputPeer>> {
@@ -389,7 +493,8 @@ impl Shared {
 
     /// Ask GDM for a display for this client and wait for the agent of the session behind it:
     /// the login screen's, or with `by_key` the session of `user`, whose device it is.
-    fn open_login(&self, login: &Login, gdm: &Gdm, remote_id: &str, client: &ClientInfo, user: u32) -> Result<u32, String> {
+    /// Returns `(agent_id, on_login_screen)`.
+    fn open_login(&self, login: &Login, gdm: &Gdm, remote_id: &str, client: &ClientInfo, user: u32) -> Result<(u32, bool), String> {
         let name = match login.by_key {
             true => Some(users::name_of(user).ok_or_else(|| format!("this device belongs to user {user}, who is not a user of this computer any more"))?),
             false => None,
@@ -405,7 +510,7 @@ impl Shared {
                     seen = Some(s.clone());
                     if let Some(id) = self.agent_of(s.uid) {
                         tracing::info!(session = %s.id, class = %s.class, uid = s.uid, agent = id, "GDM made a session for the client");
-                        return Ok(id);
+                        return Ok((id, s.class != "user"));
                     }
                 }
             }
@@ -624,6 +729,19 @@ impl InputBackend for BrokerInputBackend {
     fn release_input(&mut self, up: Event) {
         self.send(FastToAgent::ReleaseInput(up));
     }
+    fn revoke_input(&mut self) {
+        let _routing = self.shared.routing.lock().unwrap();
+        let writer = {
+            let st = self.shared.state.lock().unwrap();
+            st.current
+                .and_then(|id| st.agents.get(&id))
+                .filter(|a| a.has_uhid_ipc)
+                .map(|a| a.writer.clone())
+        };
+        if let Some(w) = writer {
+            tell(&w, ToAgent::RevokeInput);
+        }
+    }
     fn release_on_disconnect(&self) -> bool { true }
 }
 
@@ -703,17 +821,20 @@ impl Broker {
         // Not logged in: to the login screen, and remember to follow the client to wherever
         // it logs in.
         let mut following = None;
+        let mut login_screen = false;
         let id = match (found, &self.0.login, user) {
             (Some(id), _, _) => id,
             (None, Some(login), Some(uid)) => match &login.way {
                 Way::Gdm(gdm) => {
                     let remote_id = gdm::new_remote_id();
-                    let id = self.0.open_login(login, gdm, &remote_id, client, uid)?;
+                    let (id, is_greeter) = self.0.open_login(login, gdm, &remote_id, client, uid)?;
+                    login_screen = is_greeter;
                     following = Some(Follow::Gdm(remote_id, uid));
                     id
                 }
                 Way::Plasma(plasma) => {
                     let id = self.0.login_screen_agent(login, plasma)?;
+                    login_screen = true;
                     following = Some(Follow::Plasma(uid));
                     id
                 }
@@ -727,9 +848,11 @@ impl Broker {
         let (writer, request, clock_origin) = {
             let mut st = self.0.state.lock().unwrap();
             let Some(agent) = st.agents.get(&id) else { return Err("the desktop session ended".into()) };
+            let agent_uid = agent.uid;
             let writer = agent.writer.clone();
             let request = agent.client(client.clone(), &link);
             let clock_origin = agent.has_wan_ipc.then(|| link.clock_origin_monotonic_us()).flatten();
+            let is_login_screen = login_screen || self.0.greeter_uid(&st) == Some(agent_uid);
             match (following, &self.0.login) {
                 (Some(Follow::Gdm(remote_id, uid)), Some(login)) => drop(login.runtime.spawn(follow(self.0.clone(), remote_id, generation, uid))),
                 (Some(Follow::Plasma(uid)), Some(login)) => drop(login.runtime.spawn(follow_plasma(self.0.clone(), generation, uid))),
@@ -738,6 +861,8 @@ impl Broker {
             st.link = Some(link.clone());
             st.client = Some(client.clone());
             st.client_user = user;
+            st.on_login_screen = is_login_screen;
+            st.uhid_grants = 0;
             st.waiting = Some(Waiting { agent: id, reply: Some(tx) });
             (writer, request, clock_origin)
         };
@@ -763,6 +888,8 @@ impl Broker {
         if answer.is_err() {
             let mut st = self.0.state.lock().unwrap();
             (st.link, st.client, st.client_user, st.waiting) = (None, None, None, None);
+            st.on_login_screen = false;
+            st.uhid_grants = 0;
         }
         answer
     }
@@ -900,6 +1027,8 @@ impl HostHandler for Broker {
                 agent.writer.clone()
             });
             (st.link, st.client, st.client_user, st.ceiling, st.gaming, st.last_rtt_us) = (None, None, None, None, None, 0);
+            st.on_login_screen = false;
+            st.uhid_grants = 0;
             st.said.clear();
             st.generation += 1;
             [current, waiting].into_iter().flatten().collect()
@@ -970,12 +1099,13 @@ fn serve(shared: Arc<Shared>, stream: UnixStream, uid: u32, pid: i32) {
     };
     let direct = features.iter().any(|f| f == relay::DIRECTWIRE);
     let has_wan_ipc = features.iter().any(|f| f == relay::WAN_IPC);
+    let has_uhid_ipc = features.iter().any(|f| f == relay::UHID_IPC);
     let _ = reader.set_read_timeout(None);
     let (id, orphan) = {
         let mut st = shared.state.lock().unwrap();
         st.last_id += 1;
         let id = st.last_id;
-        st.agents.insert(id, Agent { writer: writer.clone(), input: None, uid, pid, features, has_wan_ipc, owed: 0 });
+        st.agents.insert(id, Agent { writer: writer.clone(), input: None, uid, pid, features, has_wan_ipc, has_uhid_ipc, owed: 0 });
         // A client whose session's agent went away, and this is its user's: it is taken up.
         (id, st.client.is_some() && st.current.is_none() && st.waiting.is_none() && may_serve(st.client_user, uid, false))
     };
@@ -1030,6 +1160,9 @@ fn serve(shared: Arc<Shared>, stream: UnixStream, uid: u32, pid: i32) {
                     // exactly here.
                     None => {
                         let old = st.current.replace(id).and_then(|o| st.agents.get_mut(&o)).map(|a| (a.writer.clone(), a.input.take()));
+                        if shared.greeter_uid(&st) != Some(uid) {
+                            st.on_login_screen = false;
+                        }
                         let (said, ceiling, gaming, last_rtt_us) = (st.said.clone(), st.ceiling, st.gaming, st.last_rtt_us);
                         drop(st);
                         // Drain the old desktop's input and refusals before
@@ -1159,6 +1292,11 @@ fn serve(shared: Arc<Shared>, stream: UnixStream, uid: u32, pid: i32) {
                     sender.finish();
                 }
             }
+            ToDaemon::RequestUhid { roles } => {
+                if !handle_uhid_request(&shared, id, uid, &writer, roles) {
+                    break;
+                }
+            }
             ToDaemon::Hello { .. } | ToDaemon::Control(_) => {}
         }
     }
@@ -1207,6 +1345,165 @@ fn main_input(shared: &Shared, id: u32) -> Option<Arc<InputPeer>> {
     let st = shared.state.lock().unwrap();
     if st.current != Some(id) { return None; }
     st.agents.get(&id)?.input.clone().filter(|input| input.fast.is_none())
+}
+
+/// Handle a privilege-separated `/dev/uhid` descriptor request from agent `id` (kernel UID `uid`).
+///
+/// Returns `true` to keep serving the agent connection (including after a policy denial or
+/// `/dev/uhid` open error, so the agent can fall back to compositor input), or `false` if writing
+/// `UhidGranted` or sending `SCM_RIGHTS` descriptors failed on a broken socket.
+fn handle_uhid_request(shared: &Shared, id: u32, uid: u32, writer: &Writer, roles: u8) -> bool {
+    let make_check = |st: &State, active_unlocked_seat0_session: bool| -> crate::uhid::GrantCheck {
+        let has_uhid_ipc = st.agents.get(&id).is_some_and(|a| a.has_uhid_ipc);
+        let input_permitted = st
+            .client
+            .as_ref()
+            .is_some_and(|c| shared.input_permitted(&c.fingerprint));
+        let authorized_user = crate::uhid::is_authorized_uhid_user(
+            uid,
+            shared.owner.as_ref().map(|o| o.1),
+            st.client_user,
+            shared.euid,
+            &shared.people,
+        );
+        crate::uhid::GrantCheck {
+            has_uhid_ipc,
+            is_current_agent: st.current == Some(id),
+            has_client: st.client.is_some(),
+            on_login_screen: st.on_login_screen,
+            client_user: st.client_user,
+            agent_uid: uid,
+            greeter_uid: shared.greeter_uid(st),
+            is_authorized_uhid_user: authorized_user,
+            active_unlocked_seat0_session,
+            input_permitted,
+            roles,
+            grants_used: st.uhid_grants,
+        }
+    };
+
+    // Fast in-memory policy check before issuing a D-Bus `logind` round-trip.
+    let initial_generation = {
+        let st = shared.state.lock().unwrap();
+        if let Err(reason) = crate::uhid::check_policy(&make_check(&st, true)) {
+            drop(st);
+            tracing::info!(agent = id, uid, roles, reason, "denied UHID descriptor request");
+            tell(writer, ToAgent::UhidDenied { reason: reason.into() });
+            return true;
+        }
+        st.generation
+    };
+
+    // Verify daemon-side via `logind` that `uid` owns an active, unlocked local graphical
+    // session on `seat0` (never while holding `shared.state`).
+    let seat0_ok = shared.verify_seat0_session(uid).is_ok();
+
+    let decision = {
+        let mut st = shared.state.lock().unwrap();
+        if st.generation != initial_generation {
+            drop(st);
+            tracing::info!(agent = id, uid, roles, "dropping stale UHID request after session changed");
+            return true;
+        }
+        match crate::uhid::check_policy(&make_check(&st, seat0_ok)) {
+            Ok(expected_count) => {
+                st.uhid_grants = st.uhid_grants.saturating_add(1);
+                Ok((expected_count, st.generation))
+            }
+            Err(reason) => Err(reason),
+        }
+    };
+
+    let (expected_count, req_generation) = match decision {
+        Ok(ok) => ok,
+        Err(reason) => {
+            tracing::info!(agent = id, uid, roles, reason, "denied UHID descriptor request");
+            tell(writer, ToAgent::UhidDenied { reason: reason.into() });
+            return true;
+        }
+    };
+
+    let fds = match shared.open_uhid_fds(roles) {
+        Ok(fds) if fds.len() == expected_count => fds,
+        Ok(fds) => {
+            let got = fds.len();
+            drop(fds);
+            let reason = format!("opened {got} /dev/uhid descriptors, expected {expected_count}");
+            tracing::warn!(agent = id, uid, roles, %reason);
+            tell(writer, ToAgent::UhidDenied { reason });
+            return true;
+        }
+        Err(reason) => {
+            tracing::warn!(agent = id, uid, roles, %reason, "failed to open /dev/uhid for agent");
+            tell(writer, ToAgent::UhidDenied { reason });
+            return true;
+        }
+    };
+
+    // Acquire `writer` FIRST, then briefly check `shared.state` so `Broker::left()` or
+    // `BrokerInputBackend::revoke_input()` cannot interleave `Left`/`RevokeInput` ahead of
+    // `UhidGranted` + `SCM_RIGHTS` (closing the TOCTOU window completely).
+    let count = fds.len() as u8;
+    let send_result = {
+        let mut w = writer.lock().unwrap();
+        let (still_valid, still_same_session) = {
+            let st = shared.state.lock().unwrap();
+            let same_session = st.generation == req_generation && st.current == Some(id);
+            let input_ok = st
+                .client
+                .as_ref()
+                .is_some_and(|c| shared.input_permitted(&c.fingerprint));
+            let valid = same_session
+                && st.client.is_some()
+                && !st.on_login_screen
+                && may_serve(st.client_user, uid, false)
+                && shared.greeter_uid(&st) != Some(uid)
+                && crate::uhid::is_authorized_uhid_user(
+                    uid,
+                    shared.owner.as_ref().map(|o| o.1),
+                    st.client_user,
+                    shared.euid,
+                    &shared.people,
+                )
+                && input_ok;
+            (valid, same_session)
+        };
+        if !still_valid {
+            drop(fds);
+            if still_same_session {
+                let reason = "client session changed before UHID grant completed".to_owned();
+                tracing::info!(agent = id, uid, roles, %reason);
+                let denied = ToAgent::UhidDenied { reason };
+                if denied.write(&mut *w).is_err() {
+                    let _ = w.shutdown(Shutdown::Both);
+                    return false;
+                }
+            } else {
+                tracing::info!(agent = id, uid, roles, "dropping stale UHID grant after session ended");
+            }
+            drop(w);
+            return true;
+        }
+        let res = ToAgent::UhidGranted { count, roles }
+            .write(&mut *w)
+            .and_then(|()| relay::send_uhid_fds(&*w, &fds));
+        // Drop the daemon's FD copies immediately so remotemand never retains a /dev/uhid dup.
+        drop(fds);
+        if res.is_err() {
+            let _ = w.shutdown(Shutdown::Both);
+        }
+        res
+    };
+    match send_result {
+        Ok(()) => {
+            tracing::info!(agent = id, uid, roles, count, "granted /dev/uhid descriptors to agent");
+            true
+        }
+        Err(err) => {
+            tracing::warn!(agent = id, uid, roles, "failed to deliver /dev/uhid descriptors to agent: {err}");
+            false
+        }
+    }
 }
 
 /// `remotemand ctl ...`, asked by `uid`. Root and the user the daemon runs as see and change
@@ -2004,6 +2301,695 @@ mod tests {
         assert_eq!(control(&shared, "pair off", ALICE), "pairing is off\n");
         assert!(!host.pairing());
         drop(host);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    fn install_devnull_uhid_opener(shared: &Shared) -> Arc<std::sync::atomic::AtomicUsize> {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = calls.clone();
+        *shared.uhid_opener.lock().unwrap() = Some(Arc::new(move |roles| {
+            c.fetch_add(1, Ordering::SeqCst);
+            let n = remoteman_uhid::DeviceRole::roles_in_mask(roles).len();
+            let mut fds = Vec::with_capacity(n);
+            for _ in 0..n {
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open("/dev/null")
+                    .map_err(|e| e.to_string())?;
+                fds.push(std::os::fd::OwnedFd::from(file));
+            }
+            Ok(fds)
+        }));
+        calls
+    }
+
+    fn pty_slave_path(master_raw: libc::c_int) -> io::Result<String> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut buf = [0u8; 256];
+            // SAFETY: `ptsname_r` writes a NUL-terminated path into caller-owned `buf`.
+            let rc = unsafe { libc::ptsname_r(master_raw, buf.as_mut_ptr().cast(), buf.len()) };
+            if rc != 0 {
+                return Err(if rc > 0 {
+                    io::Error::from_raw_os_error(rc)
+                } else {
+                    io::Error::last_os_error()
+                });
+            }
+            let path = std::ffi::CStr::from_bytes_until_nul(&buf)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+                .to_str()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            Ok(path.to_owned())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            static PTSNAME_LOCK: Mutex<()> = Mutex::new(());
+            let _guard = PTSNAME_LOCK.lock().unwrap();
+            // SAFETY: serialized via `PTSNAME_LOCK` and copied into an owned `String` before unlock.
+            let name_ptr = unsafe { libc::ptsname(master_raw) };
+            if name_ptr.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let path = unsafe { std::ffi::CStr::from_ptr(name_ptr) }
+                .to_str()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            Ok(path.to_owned())
+        }
+    }
+
+    fn make_pty_char_dev_pair() -> io::Result<(std::os::fd::OwnedFd, std::fs::File)> {
+        use std::os::fd::FromRawFd;
+        // SAFETY: standard POSIX PTY allocation with owned descriptors and valid buffers.
+        unsafe {
+            let master_raw = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+            if master_raw < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let master = std::os::fd::OwnedFd::from_raw_fd(master_raw);
+            let _ = libc::fcntl(master_raw, libc::F_SETFD, libc::FD_CLOEXEC);
+            if libc::grantpt(master_raw) != 0 || libc::unlockpt(master_raw) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let slave_path = pty_slave_path(master_raw)?;
+            let slave = std::fs::OpenOptions::new().read(true).write(true).open(&slave_path)?;
+            let mut termios: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(slave.as_raw_fd(), &mut termios) == 0 {
+                libc::cfmakeraw(&mut termios);
+                let _ = libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &termios);
+            }
+            Ok((master, slave))
+        }
+    }
+
+    fn expect_uhid_denied(agent: &UnixStream) -> String {
+        match ToAgent::read(&mut &*agent).unwrap() {
+            Some(ToAgent::UhidDenied { reason }) => reason,
+            other => panic!("expected UhidDenied, got {other:?}"),
+        }
+    }
+
+    fn expect_uhid_granted(
+        agent: &UnixStream,
+        expected_roles: u8,
+        expected_count: u8,
+    ) -> Vec<std::os::fd::OwnedFd> {
+        match ToAgent::read(&mut &*agent).unwrap() {
+            Some(ToAgent::UhidGranted { count, roles }) => {
+                assert_eq!(count, expected_count);
+                assert_eq!(roles, expected_roles);
+                relay::recv_uhid_fds(agent, count as usize).unwrap()
+            }
+            other => panic!("expected UhidGranted, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn uhid_denied_when_agent_lacks_uhid_ipc_feature() {
+        let shared = Shared::new(Some(("alice".into(), ALICE)), None, None, vec![]);
+        let calls = install_devnull_uhid_opener(&shared);
+        let agent = attach(&shared, ALICE);
+        served(&shared, 'a', &agent);
+
+        ToDaemon::RequestUhid { roles: remoteman_uhid::ROLES_HYBRID }.write(&mut &agent).unwrap();
+        assert!(expect_uhid_denied(&agent).contains("relay_uhid_v1"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Denial must not drop the agent connection.
+        Broker(shared.clone()).keyframe();
+        assert!(matches!(ToAgent::read(&mut &agent).unwrap(), Some(ToAgent::Keyframe)));
+    }
+
+    #[test]
+    fn uhid_denied_for_unassigned_idle_or_waiting_agent() {
+        let shared = Shared::new(Some(("alice".into(), ALICE)), None, None, vec![]);
+        let calls = install_devnull_uhid_opener(&shared);
+
+        // Idle agent with no client connected.
+        let first = attach_with(&shared, ALICE, vec![relay::UHID_IPC.into()]);
+        ToDaemon::RequestUhid { roles: remoteman_uhid::ROLES_HYBRID }.write(&mut &first).unwrap();
+        assert!(expect_uhid_denied(&first).contains("not currently serving"));
+
+        // Waiting agent (received Client, has not yet sent Accepted).
+        let arriving = arrive(&shared, 'a');
+        assert_eq!(asked(&first), Some("device a".into()));
+        ToDaemon::RequestUhid { roles: remoteman_uhid::ROLES_HYBRID }.write(&mut &first).unwrap();
+        assert!(expect_uhid_denied(&first).contains("not currently serving"));
+        ToDaemon::Accepted(accept(1280)).write(&mut &first).unwrap();
+        arriving.join().unwrap().unwrap();
+
+        // Second unassigned agent while `first` is `current`.
+        let second = attach_with(&shared, ALICE, vec![relay::UHID_IPC.into()]);
+        ToDaemon::RequestUhid { roles: remoteman_uhid::ROLES_HYBRID }.write(&mut &second).unwrap();
+        assert!(expect_uhid_denied(&second).contains("not currently serving"));
+
+        // Second agent while waiting during `begin_switch` (before sending Accepted).
+        begin_switch(&shared, 2).unwrap();
+        assert_eq!(asked(&second), Some("device a".into()));
+        ToDaemon::RequestUhid { roles: remoteman_uhid::ROLES_HYBRID }.write(&mut &second).unwrap();
+        assert!(expect_uhid_denied(&second).contains("not currently serving"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Connection remained intact and completes the handoff cleanly.
+        ToDaemon::Accepted(accept(1280)).write(&mut &second).unwrap();
+        told_left(&first);
+        until(|| shared.state.lock().unwrap().current == Some(2));
+    }
+
+    #[test]
+    fn uhid_denied_on_login_screen_and_for_greeter_uid_and_service_uid() {
+        use remoteman_uhid::ROLES_HYBRID;
+
+        // Login-screen flag blocks UHID until handoff to a non-greeter user session completes.
+        let shared = Shared::new(Some(("alice".into(), ALICE)), None, None, vec![]);
+        let calls = install_devnull_uhid_opener(&shared);
+        let first = attach_with(&shared, ALICE, vec![relay::UHID_IPC.into()]);
+        served(&shared, 'a', &first);
+        shared.state.lock().unwrap().on_login_screen = true;
+
+        ToDaemon::RequestUhid { roles: ROLES_HYBRID }.write(&mut &first).unwrap();
+        assert!(expect_uhid_denied(&first).contains("login screen"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Handoff via `begin_switch` + `Accepted` to a user session clears `on_login_screen`.
+        let second = attach_with(&shared, ALICE, vec![relay::UHID_IPC.into()]);
+        begin_switch(&shared, 2).unwrap();
+        assert_eq!(asked(&second), Some("device a".into()));
+        ToDaemon::Accepted(accept(1280)).write(&mut &second).unwrap();
+        told_left(&first);
+        until(|| shared.state.lock().unwrap().current == Some(2));
+        assert!(!shared.state.lock().unwrap().on_login_screen);
+
+        ToDaemon::RequestUhid { roles: ROLES_HYBRID }.write(&mut &second).unwrap();
+        let fds = expect_uhid_granted(&second, ROLES_HYBRID, 2);
+        drop(fds);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Greeter UID is explicitly rejected even if `on_login_screen` were false.
+        let shared_greeter = Shared::new(None, None, None, vec![ALICE]);
+        shared_greeter.state.lock().unwrap().test_greeter_uid = Some(ALICE);
+        let greeter_calls = install_devnull_uhid_opener(&shared_greeter);
+        let greeter = attach_with(&shared_greeter, ALICE, vec![relay::UHID_IPC.into()]);
+        served(&shared_greeter, 'a', &greeter);
+        assert!(shared_greeter.state.lock().unwrap().on_login_screen);
+        shared_greeter.state.lock().unwrap().on_login_screen = false;
+        ToDaemon::RequestUhid { roles: ROLES_HYBRID }.write(&mut &greeter).unwrap();
+        assert!(expect_uhid_denied(&greeter).contains("greeter"));
+        assert_eq!(greeter_calls.load(Ordering::SeqCst), 0);
+
+        // Unauthorized service account (not owner, not euid, not in people) is rejected.
+        let shared_svc = Shared::new(None, None, None, vec![]);
+        let svc_calls = install_devnull_uhid_opener(&shared_svc);
+        let svc = attach_with(&shared_svc, 2009, vec![relay::UHID_IPC.into()]);
+        served(&shared_svc, 'a', &svc);
+        ToDaemon::RequestUhid { roles: ROLES_HYBRID }.write(&mut &svc).unwrap();
+        assert!(expect_uhid_denied(&svc).contains("not authorized"));
+        assert_eq!(svc_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn uhid_denied_for_foreign_uid() {
+        let shared = Shared::new(Some(("alice".into(), ALICE)), None, None, vec![BOB]);
+        shared.users.set(&fp('b'), Some(BOB));
+        let calls = install_devnull_uhid_opener(&shared);
+        let bob = attach_with(&shared, BOB, vec![relay::UHID_IPC.into()]);
+        served(&shared, 'b', &bob);
+
+        // Even if state somehow attributed the connected client to another user, `!may_serve` rejects.
+        shared.state.lock().unwrap().client_user = Some(ALICE);
+        ToDaemon::RequestUhid { roles: remoteman_uhid::ROLES_HYBRID }.write(&mut &bob).unwrap();
+        assert!(expect_uhid_denied(&bob).contains("user"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn uhid_denied_when_client_lacks_input_permission() {
+        use remoteman_core::host::Permissions;
+        use remoteman_uhid::ROLES_HYBRID;
+
+        let state = std::env::temp_dir().join(format!("remotemand-uhid-perm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        std::fs::create_dir_all(state.join("host")).unwrap();
+
+        let shared = Shared::new(Some(("alice".into(), ALICE)), None, Some(&state), vec![]);
+        let calls = install_devnull_uhid_opener(&shared);
+        let options = HostOptions {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            state: state.clone(),
+            name: "test".into(),
+            os: "linux".into(),
+            features: vec!["video".into(), "input".into()],
+            pair: false,
+            input_mode: Default::default(),
+            test_drop_one_in: None,
+            wan_relay: None,
+        };
+        let host = Arc::new(Host::start(options, Broker(shared.clone())).unwrap());
+        shared.listening(&host);
+
+        host.set_permissions(&fp('a'), Permissions { input: false, ..Permissions::default() }).unwrap();
+        let alice = attach_with(&shared, ALICE, vec![relay::UHID_IPC.into()]);
+        served(&shared, 'a', &alice);
+
+        ToDaemon::RequestUhid { roles: ROLES_HYBRID }.write(&mut &alice).unwrap();
+        assert!(expect_uhid_denied(&alice).contains("input permission"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Restoring `"input"` permission allows subsequent UHID grant on the same connection.
+        host.set_permissions(&fp('a'), Permissions::default()).unwrap();
+        ToDaemon::RequestUhid { roles: ROLES_HYBRID }.write(&mut &alice).unwrap();
+        let fds = expect_uhid_granted(&alice, ROLES_HYBRID, 2);
+        drop(fds);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        Broker(shared.clone()).left();
+        told_left(&alice);
+        drop(alice);
+        if let Ok(h) = Arc::try_unwrap(host) {
+            h.stop();
+        }
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn uhid_denied_for_invalid_role_masks() {
+        let shared = Shared::new(Some(("alice".into(), ALICE)), None, None, vec![]);
+        let calls = install_devnull_uhid_opener(&shared);
+        let alice = attach_with(&shared, ALICE, vec![relay::UHID_IPC.into()]);
+        served(&shared, 'a', &alice);
+
+        for bad in [0u8, 0x08, 0x10, 0x80, 0xFF, remoteman_uhid::ROLES_FULL | 0x08] {
+            ToDaemon::RequestUhid { roles: bad }.write(&mut &alice).unwrap();
+            assert!(expect_uhid_denied(&alice).contains("role mask"), "mask 0x{bad:02x}");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(shared.state.lock().unwrap().uhid_grants, 0);
+
+        // Connection stays alive and valid role masks still succeed.
+        ToDaemon::RequestUhid { roles: remoteman_uhid::ROLE_MOUSE }.write(&mut &alice).unwrap();
+        let fds = expect_uhid_granted(&alice, remoteman_uhid::ROLE_MOUSE, 1);
+        drop(fds);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn uhid_denied_after_max_grants_per_session_and_resets_for_next_client() {
+        use remoteman_uhid::{ROLE_MOUSE, ROLES_HYBRID};
+
+        let shared = Shared::new(Some(("alice".into(), ALICE)), None, None, vec![]);
+        let calls = install_devnull_uhid_opener(&shared);
+        let alice = attach_with(&shared, ALICE, vec![relay::UHID_IPC.into()]);
+        served(&shared, 'a', &alice);
+
+        for _ in 0..crate::uhid::MAX_GRANTS_PER_SESSION {
+            ToDaemon::RequestUhid { roles: ROLES_HYBRID }.write(&mut &alice).unwrap();
+            let fds = expect_uhid_granted(&alice, ROLES_HYBRID, 2);
+            drop(fds);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), crate::uhid::MAX_GRANTS_PER_SESSION as usize);
+
+        // Grant #17 is rejected without opening `/dev/uhid`.
+        ToDaemon::RequestUhid { roles: ROLES_HYBRID }.write(&mut &alice).unwrap();
+        assert!(expect_uhid_denied(&alice).contains("limit"));
+        assert_eq!(calls.load(Ordering::SeqCst), crate::uhid::MAX_GRANTS_PER_SESSION as usize);
+
+        // Client disconnect resets the session grant counter; the next client can grant again.
+        Broker(shared.clone()).left();
+        told_left(&alice);
+        assert_eq!(shared.state.lock().unwrap().uhid_grants, 0);
+
+        served(&shared, 'a', &alice);
+        ToDaemon::RequestUhid { roles: ROLE_MOUSE }.write(&mut &alice).unwrap();
+        let fds = expect_uhid_granted(&alice, ROLE_MOUSE, 1);
+        drop(fds);
+        assert_eq!(calls.load(Ordering::SeqCst), crate::uhid::MAX_GRANTS_PER_SESSION as usize + 1);
+    }
+
+    #[test]
+    fn uhid_granted_delivers_fds_atomically_and_daemon_drops_its_copy_immediately() {
+        use std::io::{Read, Write};
+        use remoteman_uhid::{ROLES_FULL, ROLES_HYBRID};
+
+        let shared = Shared::new(Some(("alice".into(), ALICE)), None, None, vec![]);
+        let slaves: Arc<Mutex<Vec<std::fs::File>>> = Arc::new(Mutex::new(Vec::new()));
+        let s_out = slaves.clone();
+        *shared.uhid_opener.lock().unwrap() = Some(Arc::new(move |roles| {
+            let n = remoteman_uhid::DeviceRole::roles_in_mask(roles).len();
+            let mut masters = Vec::with_capacity(n);
+            let mut peer_slaves = Vec::with_capacity(n);
+            for _ in 0..n {
+                let (master, slave) = make_pty_char_dev_pair().map_err(|e| e.to_string())?;
+                masters.push(master);
+                peer_slaves.push(slave);
+            }
+            s_out.lock().unwrap().extend(peer_slaves);
+            Ok(masters)
+        }));
+
+        let alice = attach_with(&shared, ALICE, vec![relay::UHID_IPC.into()]);
+        served(&shared, 'a', &alice);
+
+        ToDaemon::RequestUhid { roles: ROLES_FULL }.write(&mut &alice).unwrap();
+        let fds = expect_uhid_granted(&alice, ROLES_FULL, 3);
+        assert_eq!(fds.len(), 3);
+
+        let mut peer_slaves = std::mem::take(&mut *slaves.lock().unwrap());
+        let mut agent_masters: Vec<std::fs::File> = fds.into_iter().map(std::fs::File::from).collect();
+        for (idx, (slave, master)) in peer_slaves.iter_mut().zip(agent_masters.iter_mut()).enumerate() {
+            let marker = [0x41u8 + idx as u8];
+            slave.write_all(&marker).unwrap();
+            let mut pfd = libc::pollfd { fd: master.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: valid pollfd pointer for 1 element.
+            let ready = unsafe { libc::poll(&mut pfd, 1, 500) };
+            assert_eq!(ready, 1, "FD {idx} did not become readable");
+            let mut got = [0u8; 1];
+            master.read_exact(&mut got).unwrap();
+            assert_eq!(got, marker, "FD {idx} did not preserve canonical role order");
+        }
+
+        // Dropping the agent's copies must cause immediate hangup/EOF on every slave PTY end,
+        // proving the daemon closed its own FD copies immediately after `send_uhid_fds`.
+        drop(agent_masters);
+        for (idx, slave) in peer_slaves.iter_mut().enumerate() {
+            let mut pfd = libc::pollfd { fd: slave.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: valid pollfd pointer for 1 element.
+            let ready = unsafe { libc::poll(&mut pfd, 1, 500) };
+            assert!(ready > 0, "daemon still holds FD {idx} (poll timed out)");
+            let mut buf = [0u8; 1];
+            match slave.read(&mut buf) {
+                Ok(0) => {}
+                Err(e) if e.raw_os_error() == Some(libc::EIO) => {}
+                other => panic!("expected EOF/EIO after closing FD {idx}, got {other:?}"),
+            }
+        }
+
+        // Switch opener to `/dev/null` and verify concurrent daemon writes never interleave
+        // between `UhidGranted` and its `SCM_RIGHTS` payload.
+        let _ = install_devnull_uhid_opener(&shared);
+        let s = shared.clone();
+        let keyframes = std::thread::spawn(move || {
+            let broker = Broker(s);
+            for _ in 0..50 {
+                broker.to_current(ToAgent::Keyframe);
+                std::thread::yield_now();
+            }
+        });
+        for _ in 0..5 {
+            ToDaemon::RequestUhid { roles: ROLES_HYBRID }.write(&mut &alice).unwrap();
+        }
+        let mut granted = 0usize;
+        let mut seen_keyframes = 0usize;
+        while granted < 5 || seen_keyframes < 50 {
+            match ToAgent::read(&mut &alice).unwrap() {
+                Some(ToAgent::Keyframe) => seen_keyframes += 1,
+                Some(ToAgent::UhidGranted { count, roles }) => {
+                    assert_eq!((count, roles), (2, ROLES_HYBRID));
+                    let fds = relay::recv_uhid_fds(&alice, count as usize).unwrap();
+                    assert_eq!(fds.len(), 2);
+                    drop(fds);
+                    granted += 1;
+                }
+                other => panic!("unexpected message during concurrent UHID grant: {other:?}"),
+            }
+        }
+        keyframes.join().unwrap();
+    }
+
+    #[test]
+    fn uhid_opener_failure_sends_denied_without_dropping_agent() {
+        let shared = Shared::new(Some(("alice".into(), ALICE)), None, None, vec![]);
+        *shared.uhid_opener.lock().unwrap() = Some(Arc::new(|_| {
+            Err("failed to open /dev/uhid (1/2): No such file or directory (ENOENT)".into())
+        }));
+        let alice = attach_with(&shared, ALICE, vec![relay::UHID_IPC.into()]);
+        served(&shared, 'a', &alice);
+
+        ToDaemon::RequestUhid { roles: remoteman_uhid::ROLES_HYBRID }.write(&mut &alice).unwrap();
+        let reason = expect_uhid_denied(&alice);
+        assert!(reason.contains("ENOENT"), "{reason}");
+
+        // Agent connection remains alive for EIS fallback.
+        Broker(shared.clone()).keyframe();
+        assert!(matches!(ToAgent::read(&mut &alice).unwrap(), Some(ToAgent::Keyframe)));
+    }
+
+    #[test]
+    fn uhid_denied_for_non_owner_local_shell_user_and_unowned_root_mode() {
+        use remoteman_uhid::ROLES_HYBRID;
+
+        // Pick a UID that is genuinely a local shell user (`users::is_person == true`),
+        // e.g. the current process UID, while simulating a root daemon (`euid = 0`).
+        // SAFETY: plain syscall with no arguments.
+        let local_user = unsafe { libc::getuid() };
+        assert!(
+            users::is_person(local_user) || std::env::var_os("CI").is_some(),
+            "expected current test user {local_user} to have a login shell"
+        );
+        let other_owner = local_user.wrapping_add(1000).max(1000);
+
+        // 1. Owned system daemon (`--user other_owner`, `euid = 0`): a non-owner local shell user
+        //    who paired their own device is STILL denied `/dev/uhid` unless listed in `--users`.
+        let mut shared_owned = Shared::new(Some(("owner".into(), other_owner)), None, None, vec![]);
+        Arc::get_mut(&mut shared_owned).unwrap().euid = 0;
+        shared_owned.users.set(&fp('m'), Some(local_user));
+        let calls_owned = install_devnull_uhid_opener(&shared_owned);
+        let local_agent = attach_with(&shared_owned, local_user, vec![relay::UHID_IPC.into()]);
+        served(&shared_owned, 'm', &local_agent);
+
+        ToDaemon::RequestUhid { roles: ROLES_HYBRID }.write(&mut &local_agent).unwrap();
+        assert!(expect_uhid_denied(&local_agent).contains("not authorized"));
+        assert_eq!(calls_owned.load(Ordering::SeqCst), 0);
+
+        // 2. Unowned root mode (`owner == None`, `client_user == None`, `euid = 0`): arbitrary
+        //    local shell users (even if listed in `--users`) are DENIED `/dev/uhid`!
+        let mut shared_root = Shared::new(None, None, None, vec![local_user]);
+        Arc::get_mut(&mut shared_root).unwrap().euid = 0;
+        let calls_root = install_devnull_uhid_opener(&shared_root);
+        let root_agent = attach_with(&shared_root, local_user, vec![relay::UHID_IPC.into()]);
+        served(&shared_root, 'a', &root_agent);
+
+        ToDaemon::RequestUhid { roles: ROLES_HYBRID }.write(&mut &root_agent).unwrap();
+        assert!(expect_uhid_denied(&root_agent).contains("not authorized"));
+        assert_eq!(calls_root.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn uhid_denied_when_seat0_session_locked_or_missing_and_granted_when_unlocked() {
+        use remoteman_uhid::ROLES_HYBRID;
+
+        let shared = Shared::new(Some(("alice".into(), ALICE)), None, None, vec![]);
+        let calls = install_devnull_uhid_opener(&shared);
+        let unlocked = Arc::new(AtomicBool::new(false));
+        let u = unlocked.clone();
+        *shared.seat0_verifier.lock().unwrap() = Some(Arc::new(move |uid| {
+            if uid == ALICE && u.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(crate::uhid::ERR_NO_ACTIVE_UNLOCKED_SEAT0)
+            }
+        }));
+
+        let alice = attach_with(&shared, ALICE, vec![relay::UHID_IPC.into()]);
+        served(&shared, 'a', &alice);
+
+        // Locked or non-seat0 session -> denied server-side without opening `/dev/uhid` or consuming budget.
+        ToDaemon::RequestUhid { roles: ROLES_HYBRID }.write(&mut &alice).unwrap();
+        assert_eq!(expect_uhid_denied(&alice), crate::uhid::ERR_NO_ACTIVE_UNLOCKED_SEAT0);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(shared.state.lock().unwrap().uhid_grants, 0);
+
+        // Session unlocks on seat0 -> granted cleanly on the same connection.
+        unlocked.store(true, Ordering::SeqCst);
+        ToDaemon::RequestUhid { roles: ROLES_HYBRID }.write(&mut &alice).unwrap();
+        let fds = expect_uhid_granted(&alice, ROLES_HYBRID, 2);
+        drop(fds);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(shared.state.lock().unwrap().uhid_grants, 1);
+    }
+
+    #[test]
+    fn uhid_toctou_session_left_during_open_never_sends_granted_after_left() {
+        use remoteman_uhid::ROLES_HYBRID;
+
+        let shared = Shared::new(Some(("alice".into(), ALICE)), None, None, vec![]);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let resume_rx = Arc::new(Mutex::new(resume_rx));
+        let opened_slaves: Arc<Mutex<Vec<std::fs::File>>> = Arc::new(Mutex::new(Vec::new()));
+        let slaves_out = opened_slaves.clone();
+        *shared.uhid_opener.lock().unwrap() = Some(Arc::new(move |roles| {
+            let n = remoteman_uhid::DeviceRole::roles_in_mask(roles).len();
+            let mut masters = Vec::with_capacity(n);
+            let mut slaves = Vec::with_capacity(n);
+            for _ in 0..n {
+                let (m, s) = make_pty_char_dev_pair().map_err(|e| e.to_string())?;
+                masters.push(m);
+                slaves.push(s);
+            }
+            slaves_out.lock().unwrap().extend(slaves);
+            let _ = entered_tx.send(());
+            let _ = resume_rx.lock().unwrap().recv_timeout(Duration::from_secs(3));
+            Ok(masters)
+        }));
+
+        let alice = attach_with(&shared, ALICE, vec![relay::UHID_IPC.into()]);
+        served(&shared, 'a', &alice);
+
+        ToDaemon::RequestUhid { roles: ROLES_HYBRID }.write(&mut &alice).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Client disconnects while `/dev/uhid` is being opened.
+        Broker(shared.clone()).left();
+        told_left(&alice);
+
+        // Now let `open_uhid_fds` return: the daemon MUST drop the FDs and MUST NOT write
+        // `UhidGranted` after `ToAgent::Left`!
+        resume_tx.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+        alice.set_read_timeout(Some(Duration::from_millis(80))).unwrap();
+        assert!(
+            matches!(ToAgent::read(&mut &alice), Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)),
+            "daemon must not send UhidGranted after Left"
+        );
+
+        // Verify all opened FDs were dropped immediately on the TOCTOU abort path.
+        use std::io::Read;
+        for (idx, slave) in opened_slaves.lock().unwrap().iter_mut().enumerate() {
+            let mut buf = [0u8; 1];
+            match slave.read(&mut buf) {
+                Ok(0) => {}
+                Err(e) if e.raw_os_error() == Some(libc::EIO) => {}
+                other => panic!("TOCTOU abort leaked FD {idx}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn uhid_e2e_accepted_before_request_grants_and_mid_session_revoke_calls_revoke_uhid() {
+        use remoteman_core::host::Permissions;
+        use remoteman_core::{Client, Handler, InputMode, Options, StreamInfo};
+        use remoteman_uhid::ROLES_HYBRID;
+        const WAIT: Duration = Duration::from_secs(3);
+
+        struct UhidDesktop {
+            req: Option<relay::UhidRequester>,
+            events: mpsc::Sender<String>,
+        }
+        struct NoopBackend;
+        impl InputBackend for NoopBackend {
+            fn input(&mut self, _: Event) {}
+        }
+        impl HostHandler for UhidDesktop {
+            fn connected(&mut self, _: &ClientInfo, _: Link) -> Result<Accept, String> {
+                Ok(accept(1280))
+            }
+            fn input_backend(&mut self) -> Option<Box<dyn InputBackend>> {
+                Some(Box::new(NoopBackend))
+            }
+            fn attach_uhid_requester(&mut self, requester: relay::UhidRequester) {
+                self.req = Some(requester);
+            }
+            fn accepted(&mut self) {
+                self.req.as_ref().unwrap().request(ROLES_HYBRID).unwrap();
+            }
+            fn uhid_granted(&mut self, roles: u8, fds: Vec<std::os::fd::OwnedFd>) {
+                let _ = self.events.send(format!("granted:{roles}:{}", fds.len()));
+            }
+            fn uhid_denied(&mut self, reason: String) {
+                let _ = self.events.send(format!("denied:{reason}"));
+            }
+            fn revoke_uhid(&mut self) {
+                let _ = self.events.send("revoke_uhid".into());
+            }
+            fn keyframe(&mut self) {}
+            fn input(&mut self, _: Event) {}
+            fn left(&mut self) {
+                let _ = self.events.send("left".into());
+            }
+        }
+        struct NoopViewer;
+        impl Handler for NoopViewer {
+            fn stream(&mut self, _: &StreamInfo) {}
+            fn frame(&mut self, _: &Frame, _: Option<i64>) {}
+            fn closed(&mut self, _: &str) {}
+        }
+
+        let state = std::env::temp_dir().join(format!("remotemand-uhid-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        let shared = Shared::new(Some(("alice".into(), ALICE)), None, Some(&state), vec![]);
+        let calls = install_devnull_uhid_opener(&shared);
+        *shared.seat0_verifier.lock().unwrap() = Some(Arc::new(|uid| {
+            if uid == ALICE { Ok(()) } else { Err(crate::uhid::ERR_NO_ACTIVE_UNLOCKED_SEAT0) }
+        }));
+
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let stop = ours.try_clone().unwrap();
+        let s = shared.clone();
+        let broker_thread = std::thread::spawn(move || serve(s, ours, ALICE, 1));
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let agent_thread = std::thread::spawn(move || {
+            relay::run_agent(theirs, vec!["input".into()], UhidDesktop { req: None, events: ev_tx })
+        });
+        until(|| shared.agent_of(ALICE).is_some());
+
+        let host = Arc::new(
+            Host::start(
+                HostOptions {
+                    listen: "127.0.0.1:0".parse().unwrap(),
+                    state: state.join("server"),
+                    name: "test".into(),
+                    os: "linux".into(),
+                    features: vec!["video".into(), "input".into()],
+                    pair: true,
+                    input_mode: InputMode::Clicks,
+                    test_drop_one_in: None,
+                    wan_relay: None,
+                },
+                Broker(shared.clone()),
+            )
+            .unwrap(),
+        );
+        shared.listening(&host);
+
+        let client = Client::connect(
+            Options {
+                input_mode: InputMode::Clicks,
+                host: host.address.to_string(),
+                state: state.join("viewer"),
+                name: "viewer".into(),
+                pair: true,
+                display: device('a').display,
+                decoders: vec![accept(1280).mode],
+                cursor: false,
+                unlock: None,
+                attach_only: false,
+                wan_relay: None,
+                test_drop_one_in: None,
+                test_delay_lost_ms: None,
+            },
+            NoopViewer,
+        )
+        .unwrap();
+
+        // Because `AcceptedFast` arrived strictly BEFORE `RequestUhid` (issued in `accepted()`),
+        // the broker has already promoted the agent to `st.current` and grants FDs cleanly!
+        assert_eq!(ev_rx.recv_timeout(WAIT).unwrap(), format!("granted:{ROLES_HYBRID}:2"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Mid-session `"input"` permission revocation sends `ToAgent::RevokeInput` -> `revoke_uhid()`!
+        let client_fp = host.devices()[0].fingerprint.clone();
+        host.set_permissions(&client_fp, Permissions { input: false, ..Permissions::default() }).unwrap();
+        assert_eq!(ev_rx.recv_timeout(WAIT).unwrap(), "revoke_uhid");
+
+        client.close();
+        assert_eq!(ev_rx.recv_timeout(WAIT).unwrap(), "left");
+        if let Ok(h) = Arc::try_unwrap(host) {
+            h.stop();
+        }
+        stop.shutdown(Shutdown::Both).unwrap();
+        agent_thread.join().unwrap().unwrap();
+        broker_thread.join().unwrap();
         let _ = std::fs::remove_dir_all(&state);
     }
 }

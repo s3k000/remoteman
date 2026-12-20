@@ -13,6 +13,8 @@
 //!   once: the connected device is told, and what is switched off stops.
 //! - `allow graphics discrete|integrated`: which card encodes on a computer with two
 //!   (`gpu.rs`); remembered, and taken from the host's next start.
+//! - `allow input-backend auto|uhid|uhid-full|eis`: Linux input backend preference;
+//!   remembered for the next start and reflected in `status` under `input`.
 //! - `update [check | install [anyway]]`, `set updates off|check|install`: the whole-computer
 //!   host's updates, asked of its daemon (`status` has how they stand, under `update`).
 
@@ -25,6 +27,7 @@ use std::sync::atomic::Ordering;
 
 use remoteman_core::Message;
 use remoteman_core::host::Host;
+use remoteman_uhid::InputBackendMode;
 
 use crate::session::Allowed;
 
@@ -44,6 +47,8 @@ pub struct Saved {
     pub unlock: u8,
     /// The card to encode on where there are two: `discrete` (the default) or `integrated`.
     pub graphics: &'static str,
+    /// Requested Linux input backend mode (`auto`, `uhid`, `uhid-full`, `eis`).
+    pub input_backend: InputBackendMode,
 }
 
 impl Saved {
@@ -56,14 +61,51 @@ impl Saved {
             _ => crate::session::UNLOCK_OFF,
         };
         let graphics = if text.lines().any(|l| l.trim() == "graphics=integrated") { "integrated" } else { "discrete" };
-        Self { files: on("files"), clipboard: on("clipboard"), unlock, graphics }
+        let input_backend = text
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("input_backend="))
+            .and_then(InputBackendMode::parse)
+            .unwrap_or(InputBackendMode::Auto);
+        Self { files: on("files"), clipboard: on("clipboard"), unlock, graphics, input_backend }
     }
 
-    fn save(&self, state: &Path) -> std::io::Result<()> {
+    pub fn save(&self, state: &Path) -> std::io::Result<()> {
         let word = |on: bool| if on { "on" } else { "off" };
         std::fs::create_dir_all(state)?;
-        std::fs::write(state.join("host-settings"), format!("files={}\nclipboard={}\nunlock={}\ngraphics={}\n", word(self.files), word(self.clipboard), unlock_word(self.unlock), self.graphics))
+        std::fs::write(
+            state.join("host-settings"),
+            format!(
+                "files={}\nclipboard={}\nunlock={}\ngraphics={}\ninput_backend={}\n",
+                word(self.files),
+                word(self.clipboard),
+                unlock_word(self.unlock),
+                self.graphics,
+                self.input_backend,
+            ),
+        )
     }
+}
+
+/// Resolve the effective Linux input backend mode using precedence:
+/// CLI `--input-backend` > `RM_INPUT_BACKEND` env var > persisted `host-settings` > `Auto`.
+pub fn resolve_input_backend(
+    cli: Option<InputBackendMode>,
+    env: Option<&str>,
+    saved: Option<InputBackendMode>,
+) -> InputBackendMode {
+    if let Some(mode) = cli {
+        return mode;
+    }
+    if let Some(raw) = env.map(str::trim).filter(|s| !s.is_empty()) {
+        match InputBackendMode::parse(raw) {
+            Some(mode) => return mode,
+            None => tracing::warn!(
+                value = raw,
+                "invalid RM_INPUT_BACKEND value; expected auto|uhid|uhid-full|eis, falling back"
+            ),
+        }
+    }
+    saved.unwrap_or(InputBackendMode::Auto)
 }
 
 /// The setting for a locked computer, as it is written and said.
@@ -229,6 +271,23 @@ fn send_file(link: Option<remoteman_core::host::Link>, path: &Path) -> Result<()
     Ok(())
 }
 
+fn populate_agent_status(status: &mut serde_json::Value, allowed: &Allowed, state: &Path) {
+    let sent = {
+        let sent = allowed.sent.lock().unwrap();
+        serde_json::json!({ "answered": sent.0, "ok": sent.1, "said": sent.2 })
+    };
+    status["clipboard"] = allowed.clipboard.load(Ordering::Relaxed).into();
+    status["files"] = allowed.files.load(Ordering::Relaxed).into();
+    status["unlock"] = unlock_word(allowed.unlock.load(Ordering::Relaxed)).into();
+    // Which card encodes: as saved (for the next start), and as chosen at this one.
+    status["graphics"] = Saved::load(state).graphics.into();
+    status["two_cards"] = crate::gpu::two_cards().into();
+    status["encoding_on"] = crate::gpu::encoding_on().into();
+    status["input"] = allowed.input_status.to_json();
+    status["client"] = serde_json::to_value(&*allowed.now.lock().unwrap()).unwrap_or_default();
+    status["sent"] = sent;
+}
+
 fn answer(back: &Back, allowed: &Allowed, state: &Path, line: &str) -> String {
     // A path may have spaces in it: everything after the word.
     if let Some(path) = line.trim().strip_prefix("send ") {
@@ -243,10 +302,6 @@ fn answer(back: &Back, allowed: &Allowed, state: &Path, line: &str) -> String {
     let mut words = line.split_whitespace();
     match (words.next(), words.next(), words.next()) {
         (Some("status") | None, _, _) => {
-            let sent = {
-                let sent = allowed.sent.lock().unwrap();
-                serde_json::json!({ "answered": sent.0, "ok": sent.1, "said": sent.2 })
-            };
             // What is the listening side's: this program's own, or asked of the daemon.
             let mut status = match back {
                 Back::Own(host) => serde_json::json!({
@@ -266,15 +321,7 @@ fn answer(back: &Back, allowed: &Allowed, state: &Path, line: &str) -> String {
                     None => return "the daemon isn't answering\n".into(),
                 },
             };
-            status["clipboard"] = allowed.clipboard.load(Ordering::Relaxed).into();
-            status["files"] = allowed.files.load(Ordering::Relaxed).into();
-            status["unlock"] = unlock_word(allowed.unlock.load(Ordering::Relaxed)).into();
-            // Which card encodes: as saved (for the next start), and as chosen at this one.
-            status["graphics"] = Saved::load(state).graphics.into();
-            status["two_cards"] = crate::gpu::two_cards().into();
-            status["encoding_on"] = crate::gpu::encoding_on().into();
-            status["client"] = serde_json::to_value(&*allowed.now.lock().unwrap()).unwrap_or_default();
-            status["sent"] = sent;
+            populate_agent_status(&mut status, allowed, state);
             format!("{status}\n")
         }
         // Pairing opened here waits for its owner's word on the device that comes (the
@@ -324,7 +371,7 @@ fn answer(back: &Back, allowed: &Allowed, state: &Path, line: &str) -> String {
                 _ => crate::session::UNLOCK_OFF,
             };
             allowed.unlock.store(unlock, Ordering::Relaxed);
-            let saved = Saved { files: allowed.files.load(Ordering::Relaxed), clipboard: allowed.clipboard.load(Ordering::Relaxed), unlock, graphics: Saved::load(state).graphics };
+            let saved = Saved { files: allowed.files.load(Ordering::Relaxed), clipboard: allowed.clipboard.load(Ordering::Relaxed), unlock, ..Saved::load(state) };
             match saved.save(state) {
                 Ok(()) => "ok\n".into(),
                 Err(e) => format!("done, but it won't be remembered: {e}\n"),
@@ -338,10 +385,23 @@ fn answer(back: &Back, allowed: &Allowed, state: &Path, line: &str) -> String {
                 Err(e) => format!("it couldn't be remembered: {e}\n"),
             }
         }
+        // Which Linux input backend to use (`auto`, `uhid`, `uhid-full`, `eis`).
+        (Some("allow"), Some("input-backend"), Some(word)) => {
+            let Some(mode) = InputBackendMode::parse(word) else {
+                return "allow input-backend auto|uhid|uhid-full|eis\n".into();
+            };
+            allowed.set_input_backend_mode(mode);
+            allowed.input_status.set_requested(mode);
+            let saved = Saved { input_backend: mode, ..Saved::load(state) };
+            match saved.save(state) {
+                Ok(()) => "ok\n".into(),
+                Err(e) => format!("done, but it won't be remembered: {e}\n"),
+            }
+        }
         (Some("allow"), Some(what @ ("clipboard" | "files")), Some(word @ ("on" | "off"))) => {
             let on = word == "on";
             if what == "clipboard" { &allowed.clipboard } else { &allowed.files }.store(on, Ordering::Relaxed);
-            let saved = Saved { files: allowed.files.load(Ordering::Relaxed), clipboard: allowed.clipboard.load(Ordering::Relaxed), unlock: allowed.unlock.load(Ordering::Relaxed), graphics: Saved::load(state).graphics };
+            let saved = Saved { files: allowed.files.load(Ordering::Relaxed), clipboard: allowed.clipboard.load(Ordering::Relaxed), unlock: allowed.unlock.load(Ordering::Relaxed), ..Saved::load(state) };
             let kept = saved.save(state);
             // The next client hears it in the hello; the connected one is told now. A
             // clipboard being shared stops as if the client had switched it off; a file
@@ -375,6 +435,235 @@ fn answer(back: &Back, allowed: &Allowed, state: &Path, line: &str) -> String {
             Back::Own(_) => "this host doesn't update itself: a newer AppImage from https://remoteman.ruxn.com/ replaces it\n".into(),
             Back::Daemon(socket) => ask_daemon(socket, line).unwrap_or_else(|| "the daemon isn't answering\n".into()),
         },
-        _ => "status | sharing on|off | pair on|off|accept|decline | drop | revoke FINGERPRINT | allow clipboard|files on|off | allow unlock off|password|key | send PATH | update [check | install [anyway]] | set updates off|check|install\n".into(),
+        _ => "status | sharing on|off | pair on|off|accept|decline | drop | revoke FINGERPRINT | allow clipboard|files on|off | allow unlock off|password|key | allow graphics discrete|integrated | allow input-backend auto|uhid|uhid-full|eis | send PATH | update [check | install [anyway]] | set updates off|check|install\n".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use remoteman_uhid::RouteState;
+
+    struct TempState(PathBuf);
+
+    impl TempState {
+        fn new(label: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "remoteman-agent-control-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempState {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn saved_input_backend_roundtrip_and_legacy_file_compat() {
+        let dir = TempState::new("saved");
+
+        // Legacy host-settings file without input_backend= defaults to Auto while keeping
+        // existing keys intact.
+        std::fs::write(
+            dir.0.join("host-settings"),
+            "files=on\nclipboard=off\nunlock=password\ngraphics=integrated\n",
+        )
+        .unwrap();
+        let legacy = Saved::load(&dir.0);
+        assert!(legacy.files);
+        assert!(!legacy.clipboard);
+        assert_eq!(legacy.unlock, crate::session::UNLOCK_WITH_PASSWORD);
+        assert_eq!(legacy.graphics, "integrated");
+        assert_eq!(legacy.input_backend, InputBackendMode::Auto);
+
+        // Unknown input_backend value falls back to Auto.
+        std::fs::write(
+            dir.0.join("host-settings"),
+            "files=off\nclipboard=on\nunlock=key\ngraphics=discrete\ninput_backend=bogus\n",
+        )
+        .unwrap();
+        let unknown = Saved::load(&dir.0);
+        assert!(!unknown.files);
+        assert!(unknown.clipboard);
+        assert_eq!(unknown.unlock, crate::session::UNLOCK_WITH_KEY);
+        assert_eq!(unknown.graphics, "discrete");
+        assert_eq!(unknown.input_backend, InputBackendMode::Auto);
+
+        // Save + load roundtrips every InputBackendMode alongside the other settings.
+        for mode in [
+            InputBackendMode::Auto,
+            InputBackendMode::Uhid,
+            InputBackendMode::UhidFull,
+            InputBackendMode::Eis,
+        ] {
+            let to_save = Saved {
+                files: true,
+                clipboard: true,
+                unlock: crate::session::UNLOCK_WITH_KEY,
+                graphics: "integrated",
+                input_backend: mode,
+            };
+            to_save.save(&dir.0).unwrap();
+            let raw = std::fs::read_to_string(dir.0.join("host-settings")).unwrap();
+            assert!(
+                raw.lines().any(|l| l == format!("input_backend={mode}")),
+                "missing input_backend={mode} in:\n{raw}"
+            );
+            let loaded = Saved::load(&dir.0);
+            assert!(loaded.files);
+            assert!(loaded.clipboard);
+            assert_eq!(loaded.unlock, crate::session::UNLOCK_WITH_KEY);
+            assert_eq!(loaded.graphics, "integrated");
+            assert_eq!(loaded.input_backend, mode);
+        }
+    }
+
+    #[test]
+    fn resolve_input_backend_precedence() {
+        // 1. CLI beats env and saved.
+        assert_eq!(
+            resolve_input_backend(
+                Some(InputBackendMode::Eis),
+                Some("uhid"),
+                Some(InputBackendMode::UhidFull),
+            ),
+            InputBackendMode::Eis
+        );
+        assert_eq!(
+            resolve_input_backend(
+                Some(InputBackendMode::Auto),
+                Some("invalid"),
+                Some(InputBackendMode::Eis),
+            ),
+            InputBackendMode::Auto
+        );
+
+        // 2. Valid env beats saved.
+        assert_eq!(
+            resolve_input_backend(None, Some("uhid-full"), Some(InputBackendMode::Eis)),
+            InputBackendMode::UhidFull
+        );
+        assert_eq!(
+            resolve_input_backend(None, Some("  UHID "), Some(InputBackendMode::Eis)),
+            InputBackendMode::Uhid
+        );
+
+        // Invalid or empty env falls back to saved, then Auto.
+        assert_eq!(
+            resolve_input_backend(None, Some("bogus"), Some(InputBackendMode::Uhid)),
+            InputBackendMode::Uhid
+        );
+        assert_eq!(
+            resolve_input_backend(None, Some("   "), Some(InputBackendMode::Eis)),
+            InputBackendMode::Eis
+        );
+        assert_eq!(
+            resolve_input_backend(None, Some("bogus"), None),
+            InputBackendMode::Auto
+        );
+
+        // 3. Saved beats default.
+        assert_eq!(
+            resolve_input_backend(None, None, Some(InputBackendMode::UhidFull)),
+            InputBackendMode::UhidFull
+        );
+
+        // 4. Default is Auto.
+        assert_eq!(
+            resolve_input_backend(None, None, None),
+            InputBackendMode::Auto
+        );
+    }
+
+    #[test]
+    fn status_input_block_schema_and_allow_command() {
+        let dir = TempState::new("status");
+        let allowed = Allowed::default();
+        assert_eq!(allowed.input_backend_mode(), InputBackendMode::Auto);
+
+        let mut status = serde_json::json!({ "daemon": false });
+        populate_agent_status(&mut status, &allowed, &dir.0);
+
+        let input = status["input"].as_object().expect("status.input must be an object");
+        let expected_keys = [
+            "requested",
+            "active",
+            "state",
+            "reason",
+            "uhid_mouse",
+            "uhid_relative",
+            "uhid_keyboard",
+            "uhid_abs",
+            "fallback_routed",
+            "wheel_hi_res_multiplier",
+        ];
+        assert_eq!(input.len(), expected_keys.len());
+        for key in expected_keys {
+            assert!(input.contains_key(key), "missing status.input key {key}");
+        }
+        assert_eq!(status["input"]["requested"], "auto");
+        assert!(status["input"]["active"].is_null());
+        assert_eq!(status["input"]["state"], "idle");
+        assert!(status["input"]["reason"].is_null());
+        assert_eq!(status["input"]["uhid_mouse"], 0);
+        assert_eq!(status["input"]["uhid_relative"], 0);
+        assert_eq!(status["input"]["uhid_keyboard"], 0);
+        assert_eq!(status["input"]["uhid_abs"], 0);
+        assert_eq!(status["input"]["fallback_routed"], 0);
+        assert_eq!(status["input"]["wheel_hi_res_multiplier"], 1);
+
+        // `allow input-backend` updates Allowed, StatusTracker, and persisted Saved.
+        let dummy_sock = dir.0.join("unused.sock");
+        let back = Back::Daemon(&dummy_sock);
+        assert_eq!(
+            answer(&back, &allowed, &dir.0, "allow input-backend uhid-full"),
+            "ok\n"
+        );
+        assert_eq!(allowed.input_backend_mode(), InputBackendMode::UhidFull);
+        assert_eq!(Saved::load(&dir.0).input_backend, InputBackendMode::UhidFull);
+
+        // Live telemetry updates surface through status["input"].
+        allowed.input_status.set_route(Some("uhid-full"), RouteState::Active, None);
+        allowed.input_status.set_multiplier(120);
+        allowed.input_status.inc_mouse();
+        allowed.input_status.inc_relative();
+        allowed.input_status.inc_keyboard();
+        allowed.input_status.inc_abs();
+        allowed.input_status.inc_fallback();
+
+        let mut updated = serde_json::json!({ "daemon": false });
+        populate_agent_status(&mut updated, &allowed, &dir.0);
+        assert_eq!(updated["input"]["requested"], "uhid-full");
+        assert_eq!(updated["input"]["active"], "uhid-full");
+        assert_eq!(updated["input"]["state"], "active");
+        assert!(updated["input"]["reason"].is_null());
+        assert_eq!(updated["input"]["uhid_mouse"], 1);
+        assert_eq!(updated["input"]["uhid_relative"], 1);
+        assert_eq!(updated["input"]["uhid_keyboard"], 1);
+        assert_eq!(updated["input"]["uhid_abs"], 1);
+        assert_eq!(updated["input"]["fallback_routed"], 1);
+        assert_eq!(updated["input"]["wheel_hi_res_multiplier"], 120);
+
+        // Invalid value is rejected without overwriting existing state.
+        let rejected = answer(&back, &allowed, &dir.0, "allow input-backend invalid");
+        assert_ne!(rejected, "ok\n");
+        assert_eq!(allowed.input_backend_mode(), InputBackendMode::UhidFull);
+        assert_eq!(Saved::load(&dir.0).input_backend, InputBackendMode::UhidFull);
+
+        // Other `allow` updates preserve persisted input_backend.
+        assert_eq!(answer(&back, &allowed, &dir.0, "allow graphics integrated"), "ok\n");
+        assert_eq!(answer(&back, &allowed, &dir.0, "allow unlock key"), "ok\n");
+        let after = Saved::load(&dir.0);
+        assert_eq!(after.graphics, "integrated");
+        assert_eq!(after.unlock, crate::session::UNLOCK_WITH_KEY);
+        assert_eq!(after.input_backend, InputBackendMode::UhidFull);
     }
 }

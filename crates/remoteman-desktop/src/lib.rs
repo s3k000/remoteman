@@ -40,6 +40,16 @@ pub enum Picture {
     Output(String),
 }
 
+/// Current display layout metadata used by the input router to decide whether
+/// a single-output kernel absolute pointer device can map directly to this display.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayoutInfo {
+    pub backend_name: &'static str,
+    pub single_output_at_origin: bool,
+    pub output_name: Option<String>,
+    pub scale: f32,
+}
+
 type Placing = Pin<Box<dyn Future<Output = Result<()>> + Send + 'static>>;
 
 impl VirtualDisplay {
@@ -80,6 +90,25 @@ impl VirtualDisplay {
             Self::Gnome(d) => d.mirrored,
             Self::Kde(d) => d.mirrored,
             Self::Wlroots(d) => d.mirrored,
+        }
+    }
+
+    /// Current display layout metadata used by the input router.
+    pub fn layout_info(&self) -> LayoutInfo {
+        match self {
+            Self::Kde(d) => d.layout_info(),
+            Self::Wlroots(d) => d.layout_info(),
+            Self::Gnome(_) => gnome_layout_info(),
+        }
+    }
+
+    /// Bind a UHID absolute pointer device (identified by its sysfs `uniq` string) to this
+    /// display's output when the compositor supports explicit per-device output binding.
+    /// Returns `None` on backends without D-Bus output binding.
+    pub fn bind_uhid_abs_output(&self, uniq: &str) -> Option<Pin<Box<dyn Future<Output = Result<bool>> + Send + 'static>>> {
+        match self {
+            Self::Kde(d) => Some(Box::pin(d.bind_input_device_output(uniq.to_owned()))),
+            Self::Wlroots(_) | Self::Gnome(_) => None,
         }
     }
 
@@ -189,13 +218,22 @@ pub async fn mirror_target() -> Result<Mirrored> {
     mutter::mirror_target().await
 }
 
+fn gnome_layout_info() -> LayoutInfo {
+    LayoutInfo {
+        backend_name: "mutter",
+        single_output_at_origin: false,
+        output_name: None,
+        scale: 1.0,
+    }
+}
+
 fn linear_pointer_scale(direct_linear: bool, display_scale: f32) -> Option<f32> {
     direct_linear.then(|| display_scale.max(0.25))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::linear_pointer_scale;
+    use super::{LayoutInfo, gnome_layout_info, linear_pointer_scale};
 
     #[test]
     fn pointer_curve_linear_scale_by_backend_and_scale() {
@@ -209,5 +247,27 @@ mod tests {
         assert_eq!(linear_pointer_scale(true, 0.0), Some(0.25));
         assert_eq!(linear_pointer_scale(true, -1.0), Some(0.25));
         assert_eq!(linear_pointer_scale(true, f32::NAN), Some(0.25));
+    }
+
+    #[test]
+    fn layout_info_defaults_and_equality() {
+        assert_eq!(
+            gnome_layout_info(),
+            LayoutInfo {
+                backend_name: "mutter",
+                single_output_at_origin: false,
+                output_name: None,
+                scale: 1.0,
+            }
+        );
+        let kde = LayoutInfo {
+            backend_name: "eis",
+            single_output_at_origin: true,
+            output_name: Some("Virtual-virtual-xdp-kde-dev.remoteman.Host".into()),
+            scale: 1.5,
+        };
+        assert_eq!(kde.clone(), kde);
+        assert_ne!(kde, gnome_layout_info());
+        assert!(format!("{kde:?}").contains("single_output_at_origin: true"));
     }
 }

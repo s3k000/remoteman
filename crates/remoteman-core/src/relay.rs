@@ -7,15 +7,16 @@
 //! Every message is a `u32` length (little-endian, of what follows), a `u8` kind, and a body:
 //! JSON for the rare ones, raw bytes for frames, cursor and input.
 
-use std::io::{self, BufReader, IoSlice, IoSliceMut, Read, Write};
+use std::io::{self, BufRead, BufReader, IoSlice, IoSliceMut, Read, Write};
 use std::mem::MaybeUninit;
 use std::net::Shutdown;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use remoteman_proto::control::Message;
@@ -27,7 +28,7 @@ use rustix::net::{self, RecvAncillaryBuffer, RecvAncillaryMessage, SendAncillary
 
 use crate::{CursorShape, InputMode};
 use crate::blob::{BlobEvent, Chunk};
-use crate::host::{Accept, ClickSample, ClientInfo, CursorMsg, HostHandler, InputBackend, InputConfig, Link, Out};
+use crate::host::{Accept, ClickSample, ClientInfo, CursorMsg, HostHandler, InputBackend, InputConfig, InputStamp, Link, Out};
 
 /// Where the daemon listens for agents: `/run/remoteman/agent.sock` for the system service,
 /// and under the user's runtime folder for one run by hand.
@@ -51,8 +52,80 @@ pub const DIRECTWIRE: &str = "relay_directwire_v1";
 /// bit 6 of `ClientV2`'s flags byte is set by the daemon).
 pub const WAN_IPC: &str = "relay_wan_v1";
 
+/// An agent offering this in Hello understands daemon-to-agent `/dev/uhid` FD handoff
+/// (`ToDaemon::RequestUhid`, `ToAgent::UhidGranted` + `SCM_RIGHTS`, `ToAgent::UhidDenied`).
+pub const UHID_IPC: &str = "relay_uhid_v1";
+
+/// Maximum number of `/dev/uhid` descriptors passed in a single handoff.
+pub const MAX_UHID_FDS: usize = 3;
+
+/// Bound waits for `SCM_RIGHTS` `/dev/uhid` descriptor handoffs after `ToAgent::UhidGranted`.
+const UHID_RECV_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Non-blocking handle for an agent handler to request privileged `/dev/uhid` FDs from the daemon.
+#[derive(Clone, Debug)]
+pub struct UhidRequester {
+    writer: Arc<Mutex<UnixStream>>,
+}
+
+impl UhidRequester {
+    pub fn new(writer: Arc<Mutex<UnixStream>>) -> Self {
+        Self { writer }
+    }
+
+    pub fn request(&self, roles: u8) -> io::Result<()> {
+        ToDaemon::RequestUhid { roles }.write(&mut *self.writer.lock().unwrap())
+    }
+}
+
 /// Bound writes as well as waits for click receipts and layout barriers.
 pub const INPUT_TIMEOUT: Duration = Duration::from_millis(250);
+
+// Darwin's XNU `unp_gc` can mark an in-flight `SCM_RIGHTS` Unix stream as `SS_CANTRCVMORE`
+// if the sender closes its descriptor before the receiver calls `recvmsg` while concurrent
+// `SCM_RIGHTS` traffic triggers GC. Hold a duplicate alive across the handoff until
+// `recv_fast_channel` receives it, matched by unique kernel `st_ino`.
+#[cfg(target_vendor = "apple")]
+mod apple_scm_guard {
+    use std::collections::VecDeque;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::net::UnixStream;
+    use std::sync::{Mutex, OnceLock};
+
+    fn table() -> &'static Mutex<VecDeque<(u64, OwnedFd)>> {
+        static TABLE: OnceLock<Mutex<VecDeque<(u64, OwnedFd)>>> = OnceLock::new();
+        TABLE.get_or_init(|| Mutex::new(VecDeque::new()))
+    }
+
+    pub fn hold(peer: &UnixStream) -> Option<u64> {
+        let file = std::fs::File::from(OwnedFd::from(peer.try_clone().ok()?));
+        let ino = file.metadata().ok()?.ino();
+        let kept = OwnedFd::from(file);
+        let mut guard = table().lock().unwrap();
+        if guard.len() >= 64 {
+            guard.pop_front();
+        }
+        guard.push_back((ino, kept));
+        Some(ino)
+    }
+
+    pub fn release_ino(ino: u64) {
+        let mut guard = table().lock().unwrap();
+        if let Some(pos) = guard.iter().position(|(k, _)| *k == ino) {
+            guard.remove(pos);
+        }
+    }
+
+    pub fn release_stream(stream: &UnixStream) {
+        if let Ok(dup) = stream.try_clone() {
+            let file = std::fs::File::from(OwnedFd::from(dup));
+            if let Ok(meta) = file.metadata() {
+                release_ino(meta.ino());
+            }
+        }
+    }
+}
 
 /// The byte immediately following AcceptedFast carries exactly one socket.
 /// Hold the main writer across both writes. The main reader never reads ahead.
@@ -67,10 +140,22 @@ pub fn send_fast_channel(main: &UnixStream, peer: &UnixStream) -> io::Result<()>
     let flags = net::SendFlags::NOSIGNAL;
     #[cfg(not(target_os = "linux"))]
     let flags = net::SendFlags::empty();
-    if rustix::io::retry_on_intr(|| net::sendmsg(main, &[IoSlice::new(b"F")], &mut control, flags))? != 1 {
-        return Err(bad("missing input socket marker"));
+    #[cfg(target_vendor = "apple")]
+    let held = apple_scm_guard::hold(peer);
+    let sent = rustix::io::retry_on_intr(|| net::sendmsg(main, &[IoSlice::new(b"F")], &mut control, flags));
+    match sent {
+        Ok(1) => Ok(()),
+        Ok(_) => {
+            #[cfg(target_vendor = "apple")]
+            if let Some(ino) = held { apple_scm_guard::release_ino(ino); }
+            Err(bad("missing input socket marker"))
+        }
+        Err(e) => {
+            #[cfg(target_vendor = "apple")]
+            if let Some(ino) = held { apple_scm_guard::release_ino(ino); }
+            Err(e.into())
+        }
     }
-    Ok(())
 }
 
 pub fn recv_fast_channel(main: &UnixStream) -> io::Result<UnixStream> {
@@ -108,8 +193,76 @@ pub fn recv_fast_channel(main: &UnixStream) -> io::Result<UnixStream> {
         return Err(bad("expected a Unix socket"));
     }
     let stream = UnixStream::from(fd);
+    #[cfg(target_vendor = "apple")]
+    apple_scm_guard::release_stream(&stream);
     stream.set_write_timeout(Some(INPUT_TIMEOUT))?;
     Ok(stream)
+}
+
+/// The byte immediately following `ToAgent::UhidGranted` carries `fds.len()` `/dev/uhid`
+/// descriptors via `SCM_RIGHTS`. Hold the main writer across both writes.
+pub fn send_uhid_fds(main: &UnixStream, fds: &[OwnedFd]) -> io::Result<()> {
+    if fds.is_empty() || fds.len() > MAX_UHID_FDS {
+        return Err(bad("invalid uhid fd count"));
+    }
+    let rights: Vec<_> = fds.iter().map(AsFd::as_fd).collect();
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_UHID_FDS))];
+    let mut control = SendAncillaryBuffer::new(&mut space);
+    if !control.push(SendAncillaryMessage::ScmRights(&rights)) {
+        return Err(bad("no space for uhid fds"));
+    }
+    #[cfg(target_os = "linux")]
+    let flags = net::SendFlags::NOSIGNAL;
+    #[cfg(not(target_os = "linux"))]
+    let flags = net::SendFlags::empty();
+    if rustix::io::retry_on_intr(|| net::sendmsg(main, &[IoSlice::new(b"U")], &mut control, flags))? != 1 {
+        return Err(bad("missing uhid fd marker"));
+    }
+    Ok(())
+}
+
+/// Receives `expected` character-device descriptors sent by [`send_uhid_fds`].
+pub fn recv_uhid_fds(main: &UnixStream, expected: usize) -> io::Result<Vec<OwnedFd>> {
+    if expected == 0 || expected > MAX_UHID_FDS {
+        return Err(bad("invalid uhid fd count"));
+    }
+    let mut marker = [0u8; 1];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_UHID_FDS))];
+    let mut control = RecvAncillaryBuffer::new(&mut space);
+    #[cfg(target_os = "linux")]
+    let flags = net::RecvFlags::CMSG_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let flags = net::RecvFlags::empty();
+    let msg = rustix::io::retry_on_intr(|| {
+        net::recvmsg(main, &mut [IoSliceMut::new(&mut marker)], &mut control, flags)
+    })?;
+    // Drain all received descriptors before validating so every error path closes them.
+    let mut received = Vec::with_capacity(expected);
+    for cmsg in control.drain() {
+        if let RecvAncillaryMessage::ScmRights(rights) = cmsg {
+            received.extend(rights);
+        }
+    }
+    if msg.bytes != 1 || marker != *b"U" || msg.flags.contains(net::ReturnFlags::CTRUNC) {
+        return Err(bad("invalid uhid fd marker"));
+    }
+    if received.len() != expected {
+        return Err(bad("uhid fd count mismatch"));
+    }
+    let mut validated = Vec::with_capacity(received.len());
+    for fd in received {
+        #[cfg(not(target_os = "linux"))]
+        rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+        let file = std::fs::File::from(fd);
+        if !file.metadata()?.file_type().is_char_device() {
+            return Err(bad("expected a character device"));
+        }
+        let fd = OwnedFd::from(file);
+        #[cfg(target_os = "linux")]
+        rustix::io::ioctl_fionbio(&fd, true)?;
+        validated.push(fd);
+    }
+    Ok(validated)
 }
 
 /// Daemon to agent.
@@ -144,6 +297,12 @@ pub enum ToAgent {
     VsyncPhase { next_vsync_host_us: u64, period_us: u32, margin_us: u32 },
     /// Daemon's `CLOCK_MONOTONIC` session epoch in microseconds, for cross-process clock sync.
     ClockOrigin(u64),
+    /// Immediately followed by `count` `/dev/uhid` descriptors read by [`recv_uhid_fds`].
+    UhidGranted { count: u8, roles: u8 },
+    /// The daemon denied or failed a `/dev/uhid` request.
+    UhidDenied { reason: String },
+    /// The connected client's `"input"` permission was revoked mid-session.
+    RevokeInput,
 }
 
 /// Agent to daemon.
@@ -175,6 +334,8 @@ pub enum ToDaemon {
     Restart2(Accept),
     /// Controller rumble for `pad` (`large` low-frequency, `small` high-frequency, 0..=255).
     Rumble { pad: u8, large: u8, small: u8 },
+    /// Request privileged `/dev/uhid` descriptors from the daemon for the given role mask.
+    RequestUhid { roles: u8 },
 }
 
 fn put_blob(w: &mut impl Write, kind: u8, event: &BlobEvent) -> io::Result<()> {
@@ -461,6 +622,9 @@ impl ToAgent {
                 put(w, 0x1E, &[&next_vsync_host_us.to_le_bytes(), &period_us.to_le_bytes(), &margin_us.to_le_bytes()])
             }
             ToAgent::ClockOrigin(origin_us) => put(w, 0x1F, &[&origin_us.to_le_bytes()]),
+            ToAgent::UhidGranted { count, roles } => put(w, 0x24, &[&[*count, *roles]]),
+            ToAgent::UhidDenied { reason } => put(w, 0x25, &[reason.as_bytes()]),
+            ToAgent::RevokeInput => put(w, 0x26, &[]),
         }
     }
 
@@ -508,6 +672,9 @@ impl ToAgent {
                 margin_us: u32::from_le_bytes(b[12..16].try_into().unwrap()),
             },
             0x1F if b.len() == 8 => ToAgent::ClockOrigin(number(&b)),
+            0x24 if b.len() == 2 => ToAgent::UhidGranted { count: b[0], roles: b[1] },
+            0x25 => ToAgent::UhidDenied { reason: String::from_utf8(b).map_err(|_| bad("not text"))? },
+            0x26 if b.is_empty() => ToAgent::RevokeInput,
             _ => return Err(bad("unknown message for an agent")),
         }))
     }
@@ -537,6 +704,7 @@ impl ToDaemon {
             ToDaemon::Frame2 { key, recovery, capture_us, data } => put(w, 0x0B, &[&[*key as u8 | (*recovery as u8) << 1], &capture_us.to_le_bytes(), data]),
             ToDaemon::Restart2(accept) => put(w, 0x0C, &[&serde_json::to_vec(accept)?]),
             ToDaemon::Rumble { pad, large, small } => put(w, 0x0D, &[&[*pad, *large, *small]]),
+            ToDaemon::RequestUhid { roles } => put(w, 0x23, &[&[*roles]]),
         }
     }
 
@@ -571,6 +739,7 @@ impl ToDaemon {
             0x0B if b.len() >= 9 => ToDaemon::Frame2 { key: b[0] & 1 != 0, recovery: b[0] & 2 != 0, capture_us: u64::from_le_bytes(b[1..9].try_into().unwrap()), data: b[9..].to_vec() },
             0x0C => ToDaemon::Restart2(serde_json::from_slice(&b)?),
             0x0D if b.len() == 3 => ToDaemon::Rumble { pad: b[0], large: b[1], small: b[2] },
+            0x23 if b.len() == 1 => ToDaemon::RequestUhid { roles: b[0] },
             _ => return Err(bad("unknown message for the daemon")),
         }))
     }
@@ -580,11 +749,31 @@ impl ToDaemon {
 struct AgentInput {
     progress: Option<Arc<AtomicU64>>,
     feedback: Option<mpsc::Sender<FastToDaemon>>,
+    clock: Option<fn() -> i64>,
 }
 
 impl AgentInput {
     fn reply(&self, message: FastToDaemon) {
         if let Some(tx) = &self.feedback { let _ = tx.send(message); }
+    }
+
+    fn event_kind(event: &Event) -> Option<&'static str> {
+        match event {
+            Event::PointerBy { .. } => Some("rel"),
+            Event::PointerTo { .. } => Some("abs"),
+            Event::Button { down: true, .. } | Event::ButtonAt { down: true, .. } => Some("button_down"),
+            Event::Button { down: false, .. } | Event::ButtonAt { down: false, .. } => Some("button_up"),
+            Event::Key { down: true, .. } => Some("key_down"),
+            Event::Key { down: false, .. } => Some("key_up"),
+            Event::Scroll { .. } => Some("scroll"),
+            _ => None,
+        }
+    }
+
+    fn stamp(&self, kind: &'static str, seq: u64) -> Option<InputStamp> {
+        let now = self.clock?;
+        let t = now();
+        Some(InputStamp { kind, route: "relay", seq, recv: t, queued: t, dequeued: t })
     }
 
     fn dispatch(&self, backend: &mut (impl InputBackend + ?Sized), input: FastToAgent) {
@@ -594,18 +783,27 @@ impl AgentInput {
         match input {
             FastToAgent::Input { event, motion_id } => {
                 let moved = matches!(event, Event::PointerTo { .. } | Event::PointerBy { .. });
+                let stamp = self.clock.and_then(|_| Self::event_kind(&event))
+                    .and_then(|kind| self.stamp(kind, motion_id.unwrap_or(0)));
                 if let Some(id) = motion_id {
                     progress(u64::MAX);
+                    if let Some(s) = stamp { backend.begin_input(s); }
                     backend.input_motion(event, id);
+                    if stamp.is_some() { backend.end_input(); }
                     progress(id);
                 } else {
+                    if let Some(s) = stamp { backend.begin_input(s); }
                     backend.input(event);
+                    if stamp.is_some() { backend.end_input(); }
                 }
                 if moved { backend.pointer_moved(); }
             }
             FastToAgent::ButtonAt { x, y, button, down, motion_id, receipt, seq } => {
+                let stamp = self.stamp("button_at", motion_id);
                 progress(u64::MAX);
+                if let Some(s) = stamp { backend.begin_input(s); }
                 let sample = backend.button_at_motion(x, y, button, down, motion_id, receipt);
+                if stamp.is_some() { backend.end_input(); }
                 progress(motion_id);
                 if receipt.is_some() {
                     self.reply(FastToDaemon::ClickReply { seq, sample });
@@ -613,7 +811,10 @@ impl AgentInput {
                 backend.pointer_moved();
             }
             FastToAgent::Click { button, probe, seq } => {
+                let stamp = self.stamp("click", 0);
+                if let Some(s) = stamp { backend.begin_input(s); }
                 let sample = backend.click(button, probe);
+                if stamp.is_some() { backend.end_input(); }
                 self.reply(FastToDaemon::ClickReply { seq, sample });
             }
             FastToAgent::ReleaseInput(up) => backend.release_input(up),
@@ -632,11 +833,52 @@ enum InputSource {
     Main(mpsc::Receiver<FastToAgent>),
 }
 
+enum PollInput {
+    Message(FastToAgent),
+    Timeout,
+    Retry,
+    Closed,
+}
+
 impl InputSource {
     fn next(&mut self) -> Option<FastToAgent> {
         match self {
             Self::Fast(r) => FastToAgent::read(r).ok().flatten(),
             Self::Main(rx) => rx.recv().ok(),
+        }
+    }
+
+    fn next_timeout(&mut self, wait: Duration) -> PollInput {
+        match self {
+            Self::Main(rx) => match rx.recv_timeout(wait) {
+                Ok(msg) => PollInput::Message(msg),
+                Err(mpsc::RecvTimeoutError::Timeout) => PollInput::Timeout,
+                Err(mpsc::RecvTimeoutError::Disconnected) => PollInput::Closed,
+            },
+            Self::Fast(r) => {
+                if r.buffer().is_empty() {
+                    if r.get_ref().set_read_timeout(Some(wait)).is_err() {
+                        return PollInput::Closed;
+                    }
+                    match r.fill_buf() {
+                        Ok(&[]) => return PollInput::Closed,
+                        Ok(_) => {
+                            if r.get_ref().set_read_timeout(None).is_err() {
+                                return PollInput::Closed;
+                            }
+                        }
+                        Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                            return PollInput::Timeout;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => return PollInput::Retry,
+                        Err(_) => return PollInput::Closed,
+                    }
+                }
+                match FastToAgent::read(r) {
+                    Ok(Some(msg)) => PollInput::Message(msg),
+                    Ok(None) | Err(_) => PollInput::Closed,
+                }
+            }
         }
     }
 }
@@ -666,7 +908,30 @@ impl AgentWorker {
             }
         };
         let thread = thread::Builder::new().name("agent input".into()).spawn(move || {
-            while let Some(message) = source.next() {
+            let interval = backend.maintenance_interval().map(|d| d.max(Duration::from_millis(1)));
+            let mut last_maintain = Instant::now();
+            loop {
+                let message = if let Some(interval) = interval {
+                    let wait = interval.saturating_sub(last_maintain.elapsed());
+                    if wait.is_zero() {
+                        backend.maintain_input(true);
+                        last_maintain = Instant::now();
+                        continue;
+                    }
+                    match source.next_timeout(wait) {
+                        PollInput::Message(msg) => msg,
+                        PollInput::Timeout => {
+                            backend.maintain_input(true);
+                            last_maintain = Instant::now();
+                            continue;
+                        }
+                        PollInput::Retry => continue,
+                        PollInput::Closed => break,
+                    }
+                } else {
+                    let Some(msg) = source.next() else { break };
+                    msg
+                };
                 if let FastToAgent::Fence { seq } = message {
                     // The daemon may resume its own worker as soon as it has
                     // written Configure. Keep this worker parked until the
@@ -745,7 +1010,8 @@ impl Session {
             link.feedback = Some(tx);
             rx
         });
-        let input = AgentInput { progress: link.motion_progress(), feedback: link.feedback.clone() };
+        let progress = link.motion_progress();
+        let link_feedback = link.feedback.clone();
         let session_link = link.clone();
         let accept = match handler.connected(&info, link) {
             Ok(accept) => accept,
@@ -755,6 +1021,11 @@ impl Session {
             }
         };
         self.link = Some(session_link);
+        let input = AgentInput {
+            progress,
+            feedback: link_feedback,
+            clock: handler.input_clock(),
+        };
         self.input = Some(input.clone());
         let backend = handler.input_backend();
         // The daemon only starts writing after it has consumed
@@ -762,9 +1033,8 @@ impl Session {
         let pair = if backend.is_some() && config.is_some() { UnixStream::pair().ok() } else { None };
         let (fast, peer) = pair.unzip();
         if let Some(s) = &fast { s.set_write_timeout(Some(INPUT_TIMEOUT))?; }
-        if let Some(backend) = backend {
-            self.worker = Some(AgentWorker::start(backend, input, fast.as_ref())?);
-        }
+        // Write Accepted / AcceptedFast (+ SCM_RIGHTS) BEFORE spawning AgentWorker or calling
+        // handler.accepted(), so no RequestUhid can ever reach remotemand ahead of acceptance.
         {
             let mut w = self.writer.lock().unwrap();
             if let Some(peer) = peer {
@@ -774,6 +1044,10 @@ impl Session {
                 ToDaemon::Accepted(accept).write(&mut *w)?;
             }
         }
+        if let Some(backend) = backend {
+            self.worker = Some(AgentWorker::start(backend, input, fast.as_ref())?);
+        }
+        handler.accepted();
         if let Some(rx) = feedback {
             let w = self.writer.clone();
             self.carrying.push(thread::Builder::new().name("to daemon: cursor".into()).spawn(move || {
@@ -892,6 +1166,19 @@ impl Session {
                         link.set_clock_origin_monotonic_us(origin_us);
                     }
                 }
+                ToAgent::UhidGranted { count, roles } => {
+                    let prev_timeout = reader.read_timeout().ok().flatten();
+                    reader.set_read_timeout(Some(UHID_RECV_TIMEOUT)).context("set uhid fd timeout")?;
+                    let fds = recv_uhid_fds(reader, count as usize);
+                    let restore = reader.set_read_timeout(prev_timeout);
+                    let fds = fds.context("receive uhid fds")?;
+                    restore.context("restore read timeout")?;
+                    if serving {
+                        handler.uhid_granted(roles, fds);
+                    }
+                }
+                ToAgent::UhidDenied { reason } if serving => handler.uhid_denied(reason),
+                ToAgent::RevokeInput if serving => handler.revoke_uhid(),
                 ToAgent::Left => self.stop(handler),
                 _ => {}
             }
@@ -908,10 +1195,14 @@ pub fn run_agent(socket: UnixStream, mut features: Vec<String>, mut handler: imp
     if features.iter().any(|f| f == "input") && !features.iter().any(|f| f == DIRECTWIRE) {
         features.push(DIRECTWIRE.into());
     }
+    if features.iter().any(|f| f == "input") && !features.iter().any(|f| f == UHID_IPC) {
+        features.push(UHID_IPC.into());
+    }
     if !features.iter().any(|f| f == WAN_IPC) {
         features.push(WAN_IPC.into());
     }
     ToDaemon::Hello { features }.write(&mut *writer.lock().unwrap()).context("say hello to the daemon")?;
+    handler.attach_uhid_requester(UhidRequester::new(writer.clone()));
     let mut session = Session { writer, blobs: Arc::default(), input: None, link: None, worker: None, carrying: Vec::new() };
     let result = session.serve(&mut reader, &mut handler);
     // Also end any writes still in progress when the daemon went away.
@@ -1297,5 +1588,568 @@ mod tests {
         let _ = daemon.shutdown(Shutdown::Write);
         while let Ok(Some(_)) = ToDaemon::read(&mut daemon) {}
         handle.join().unwrap().unwrap();
+    }
+
+    fn open_dev_null() -> OwnedFd {
+        std::fs::OpenOptions::new().read(true).write(true).open("/dev/null").unwrap().into()
+    }
+
+    #[test]
+    fn uhid_wire_messages_roundtrip_and_reject_malformed() {
+        let mut to_daemon_wire = Vec::new();
+        ToDaemon::RequestUhid { roles: 0b0000_0111 }.write(&mut to_daemon_wire).unwrap();
+        assert_eq!(to_daemon_wire[4], 0x23);
+        let mut rd = &to_daemon_wire[..];
+        assert!(matches!(ToDaemon::read(&mut rd).unwrap(), Some(ToDaemon::RequestUhid { roles: 0b0000_0111 })));
+        assert!(ToDaemon::read(&mut rd).unwrap().is_none());
+
+        // Malformed RequestUhid lengths (0 and 2 bytes) are rejected.
+        let bad_req_empty = [1u8, 0, 0, 0, 0x23];
+        let bad_req_long = [3u8, 0, 0, 0, 0x23, 1, 2];
+        assert!(ToDaemon::read(&mut &bad_req_empty[..]).is_err());
+        assert!(ToDaemon::read(&mut &bad_req_long[..]).is_err());
+
+        let mut to_agent_wire = Vec::new();
+        ToAgent::UhidGranted { count: 3, roles: 0b111 }.write(&mut to_agent_wire).unwrap();
+        assert_eq!(to_agent_wire[4], 0x24);
+        ToAgent::UhidDenied { reason: "permission denied".into() }.write(&mut to_agent_wire).unwrap();
+        ToAgent::RevokeInput.write(&mut to_agent_wire).unwrap();
+        let mut ra = &to_agent_wire[..];
+        assert!(matches!(ToAgent::read(&mut ra).unwrap(), Some(ToAgent::UhidGranted { count: 3, roles: 0b111 })));
+        assert!(matches!(ToAgent::read(&mut ra).unwrap(), Some(ToAgent::UhidDenied { reason }) if reason == "permission denied"));
+        assert!(matches!(ToAgent::read(&mut ra).unwrap(), Some(ToAgent::RevokeInput)));
+        assert!(ToAgent::read(&mut ra).unwrap().is_none());
+
+        // Malformed UhidGranted length, invalid UTF-8 UhidDenied, and non-empty RevokeInput are rejected.
+        let bad_granted = [2u8, 0, 0, 0, 0x24, 1];
+        let bad_denied_utf8 = [3u8, 0, 0, 0, 0x25, 0xFF, 0xFE];
+        let bad_revoke_non_empty = [2u8, 0, 0, 0, 0x26, 1];
+        assert!(ToAgent::read(&mut &bad_granted[..]).is_err());
+        assert!(ToAgent::read(&mut &bad_denied_utf8[..]).is_err());
+        assert!(ToAgent::read(&mut &bad_revoke_non_empty[..]).is_err());
+    }
+
+    #[test]
+    fn uhid_scm_rights_passes_two_and_three_fds_with_cloexec() {
+        let (tx, rx) = UnixStream::pair().unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+
+        for count in [2usize, 3usize] {
+            let fds: Vec<OwnedFd> = (0..count).map(|_| open_dev_null()).collect();
+            send_uhid_fds(&tx, &fds).unwrap();
+            let got = recv_uhid_fds(&rx, count).unwrap();
+            assert_eq!(got.len(), count);
+            for fd in &got {
+                let flags = rustix::io::fcntl_getfd(fd).unwrap();
+                assert!(flags.contains(rustix::io::FdFlags::CLOEXEC), "received uhid fd must have CLOEXEC");
+            }
+        }
+    }
+
+    #[test]
+    fn uhid_scm_rights_rejects_bad_counts_marker_and_non_char_device() {
+        let (tx, rx) = UnixStream::pair().unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+
+        // 0 FDs and > MAX_UHID_FDS rejected on both sides.
+        assert!(send_uhid_fds(&tx, &[]).is_err());
+        let four: Vec<OwnedFd> = (0..4).map(|_| open_dev_null()).collect();
+        assert!(send_uhid_fds(&tx, &four).is_err());
+        assert!(recv_uhid_fds(&rx, 0).is_err());
+        assert!(recv_uhid_fds(&rx, MAX_UHID_FDS + 1).is_err());
+
+        // Count mismatch: sent 2, expected 3.
+        let two: Vec<OwnedFd> = (0..2).map(|_| open_dev_null()).collect();
+        send_uhid_fds(&tx, &two).unwrap();
+        assert!(recv_uhid_fds(&rx, 3).is_err());
+
+        // Count mismatch: sent 3, expected 2.
+        let three: Vec<OwnedFd> = (0..3).map(|_| open_dev_null()).collect();
+        send_uhid_fds(&tx, &three).unwrap();
+        assert!(recv_uhid_fds(&rx, 2).is_err());
+
+        // Bad marker byte ('X') with a valid FD is rejected cleanly.
+        {
+            let fd = open_dev_null();
+            let rights = [fd.as_fd()];
+            let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+            let mut control = SendAncillaryBuffer::new(&mut space);
+            assert!(control.push(SendAncillaryMessage::ScmRights(&rights)));
+            net::sendmsg(&tx, &[IoSlice::new(b"X")], &mut control, net::SendFlags::empty()).unwrap();
+            assert!(recv_uhid_fds(&rx, 1).is_err());
+        }
+
+        // Sending 4 FDs (> MAX_UHID_FDS) directly is rejected cleanly.
+        {
+            let rights: Vec<_> = four.iter().map(AsFd::as_fd).collect();
+            let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(4))];
+            let mut control = SendAncillaryBuffer::new(&mut space);
+            assert!(control.push(SendAncillaryMessage::ScmRights(&rights)));
+            net::sendmsg(&tx, &[IoSlice::new(b"U")], &mut control, net::SendFlags::empty()).unwrap();
+            assert!(recv_uhid_fds(&rx, 3).is_err());
+        }
+
+        // Plain marker with 0 FDs attached is rejected.
+        {
+            let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+            let mut control = SendAncillaryBuffer::new(&mut space);
+            net::sendmsg(&tx, &[IoSlice::new(b"U")], &mut control, net::SendFlags::empty()).unwrap();
+            assert!(recv_uhid_fds(&rx, 1).is_err());
+        }
+
+        // Non-character-device FD (Unix socket) is rejected.
+        {
+            let (sock_a, _sock_b) = UnixStream::pair().unwrap();
+            let sock_fd: OwnedFd = sock_a.into();
+            send_uhid_fds(&tx, &[sock_fd]).unwrap();
+            assert!(recv_uhid_fds(&rx, 1).is_err());
+        }
+    }
+
+    #[test]
+    fn session_drains_uhid_granted_when_not_serving_and_delivers_when_serving() {
+        struct UhidAgent {
+            requester: Option<UhidRequester>,
+            events: mpsc::Sender<String>,
+        }
+        impl HostHandler for UhidAgent {
+            fn connected(&mut self, client: &ClientInfo, _link: Link) -> Result<Accept, String> {
+                Ok(Accept {
+                    mode: Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 8 },
+                    width: client.display.width,
+                    height: 2,
+                    refresh: 60,
+                    colour: "bt709".into(),
+                    sdr_white: 0,
+                    peak: 0,
+                })
+            }
+            fn accepted(&mut self) {
+                if let Some(req) = &self.requester {
+                    req.request(0b111).unwrap();
+                }
+            }
+            fn keyframe(&mut self) {
+                let _ = self.events.send("keyframe".into());
+            }
+            fn input(&mut self, _: Event) {}
+            fn left(&mut self) {
+                let _ = self.events.send("left".into());
+            }
+            fn attach_uhid_requester(&mut self, requester: UhidRequester) {
+                self.requester = Some(requester);
+                let _ = self.events.send("attached".into());
+            }
+            fn uhid_granted(&mut self, roles: u8, fds: Vec<OwnedFd>) {
+                let _ = self.events.send(format!("granted:{roles}:{}", fds.len()));
+            }
+            fn uhid_denied(&mut self, reason: String) {
+                let _ = self.events.send(format!("denied:{reason}"));
+            }
+            fn revoke_uhid(&mut self) {
+                let _ = self.events.send("revoke_uhid".into());
+            }
+        }
+
+        let (agent_sock, mut daemon) = UnixStream::pair().unwrap();
+        daemon.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            run_agent(agent_sock, vec!["input".into()], UhidAgent { requester: None, events: tx })
+        });
+
+        let Some(ToDaemon::Hello { features }) = ToDaemon::read(&mut daemon).unwrap() else {
+            panic!("expected hello");
+        };
+        assert!(features.iter().any(|f| f == UHID_IPC), "expected UHID_IPC in {features:?}");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "attached");
+
+        // Send UhidGranted + SCM_RIGHTS and RevokeInput BEFORE any client is serving: must be
+        // drained/ignored without invoking handler callbacks and without desyncing the stream!
+        let stale_fds = [open_dev_null(), open_dev_null()];
+        ToAgent::UhidGranted { count: 2, roles: 0b011 }.write(&mut daemon).unwrap();
+        send_uhid_fds(&daemon, &stale_fds).unwrap();
+        ToAgent::UhidDenied { reason: "ignored while idle".into() }.write(&mut daemon).unwrap();
+        ToAgent::RevokeInput.write(&mut daemon).unwrap();
+
+        // Now connect a client: Accepted MUST arrive strictly BEFORE RequestUhid!
+        client("first", 320).write(&mut daemon).unwrap();
+        assert!(matches!(ToDaemon::read(&mut daemon).unwrap(), Some(ToDaemon::Accepted(a)) if a.width == 320));
+        assert!(matches!(ToDaemon::read(&mut daemon).unwrap(), Some(ToDaemon::RequestUhid { roles: 0b111 })));
+
+        // While serving, UhidGranted, UhidDenied, and RevokeInput reach the handler in order.
+        let live_fds = [open_dev_null(), open_dev_null(), open_dev_null()];
+        ToAgent::UhidGranted { count: 3, roles: 0b111 }.write(&mut daemon).unwrap();
+        send_uhid_fds(&daemon, &live_fds).unwrap();
+        ToAgent::UhidDenied { reason: "busy".into() }.write(&mut daemon).unwrap();
+        ToAgent::RevokeInput.write(&mut daemon).unwrap();
+        ToAgent::Keyframe.write(&mut daemon).unwrap();
+
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "granted:7:3");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "denied:busy");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "revoke_uhid");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "keyframe");
+
+        // After Left (!serving again), another in-flight UhidGranted + SCM_RIGHTS is drained
+        // cleanly and a second Client still receives Accepted strictly BEFORE RequestUhid.
+        ToAgent::Left.write(&mut daemon).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "left");
+
+        let late_fds = [open_dev_null()];
+        ToAgent::UhidGranted { count: 1, roles: 0b001 }.write(&mut daemon).unwrap();
+        send_uhid_fds(&daemon, &late_fds).unwrap();
+        ToAgent::RevokeInput.write(&mut daemon).unwrap();
+
+        client("second", 640).write(&mut daemon).unwrap();
+        assert!(matches!(ToDaemon::read(&mut daemon).unwrap(), Some(ToDaemon::Accepted(a)) if a.width == 640));
+        assert!(matches!(ToDaemon::read(&mut daemon).unwrap(), Some(ToDaemon::RequestUhid { roles: 0b111 })));
+
+        // Confirm no stray callbacks arrived from the drained !serving messages.
+        assert!(rx.try_recv().is_err());
+
+        daemon.shutdown(Shutdown::Write).unwrap();
+        while let Ok(Some(_)) = ToDaemon::read(&mut daemon) {}
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn accepted_fast_arrives_strictly_before_request_uhid_even_with_immediate_maintenance() {
+        struct ImmediateUhidBackend {
+            req: UhidRequester,
+            sent: bool,
+        }
+        impl InputBackend for ImmediateUhidBackend {
+            fn input(&mut self, _: Event) {}
+            fn maintenance_interval(&self) -> Option<Duration> {
+                Some(Duration::from_millis(1))
+            }
+            fn maintain_input(&mut self, _live: bool) {
+                if !self.sent {
+                    self.sent = true;
+                    let _ = self.req.request(0b011);
+                }
+            }
+        }
+        struct FastUhidAgent {
+            req: Option<UhidRequester>,
+        }
+        impl HostHandler for FastUhidAgent {
+            fn connected(&mut self, _: &ClientInfo, _: Link) -> Result<Accept, String> {
+                Ok(Accept {
+                    mode: Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 8 },
+                    width: 640,
+                    height: 480,
+                    refresh: 60,
+                    colour: "bt709".into(),
+                    sdr_white: 0,
+                    peak: 0,
+                })
+            }
+            fn input_backend(&mut self) -> Option<Box<dyn InputBackend>> {
+                Some(Box::new(ImmediateUhidBackend { req: self.req.clone().unwrap(), sent: false }))
+            }
+            fn attach_uhid_requester(&mut self, requester: UhidRequester) {
+                self.req = Some(requester);
+            }
+            fn accepted(&mut self) {
+                self.req.as_ref().unwrap().request(0b111).unwrap();
+            }
+            fn keyframe(&mut self) {}
+            fn input(&mut self, _: Event) {}
+            fn left(&mut self) {}
+        }
+
+        let (agent_sock, mut daemon) = UnixStream::pair().unwrap();
+        daemon.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let handle = thread::spawn(move || {
+            run_agent(agent_sock, vec!["input".into()], FastUhidAgent { req: None })
+        });
+        assert!(matches!(ToDaemon::read(&mut daemon).unwrap(), Some(ToDaemon::Hello { .. })));
+
+        let display = Display { width: 640, height: 480, scale: 1.0, refresh: 60, placement: Default::default(), hdr: false, headroom: 0.0 };
+        let info = ClientInfo { name: "fast".into(), fingerprint: "fp".into(), display, decoders: vec![], cursor: false, unlock: None, attach_only: false, logged_in_here: false, frame_clock_us: None };
+        ToAgent::ClientV2 { info, elapsed_us: 0, input: InputConfig::default() }.write(&mut daemon).unwrap();
+
+        // AcceptedFast + fast-channel SCM_RIGHTS MUST arrive BEFORE any RequestUhid!
+        assert!(matches!(ToDaemon::read(&mut daemon).unwrap(), Some(ToDaemon::AcceptedFast(a)) if a.width == 640));
+        let _fast = recv_fast_channel(&daemon).unwrap();
+
+        let mut roles = Vec::new();
+        for _ in 0..2 {
+            match ToDaemon::read(&mut daemon).unwrap() {
+                Some(ToDaemon::RequestUhid { roles: r }) => roles.push(r),
+                _ => panic!("expected RequestUhid after AcceptedFast"),
+            }
+        }
+        roles.sort();
+        assert_eq!(roles, vec![0b011, 0b111]);
+
+        daemon.shutdown(Shutdown::Write).unwrap();
+        while let Ok(Some(_)) = ToDaemon::read(&mut daemon) {}
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn agent_input_dispatch_brackets_measured_events_when_input_clock_is_some() {
+        use std::sync::atomic::AtomicI64;
+
+        static TICK: AtomicI64 = AtomicI64::new(100);
+        fn test_clock() -> i64 {
+            TICK.fetch_add(10, Ordering::SeqCst)
+        }
+
+        #[derive(Default)]
+        struct TimingBackend {
+            active: Option<InputStamp>,
+            recorded: Vec<(&'static str, &'static str, u64, i64, i64, i64)>,
+            untimed_calls: usize,
+        }
+        impl InputBackend for TimingBackend {
+            fn begin_input(&mut self, stamp: InputStamp) {
+                assert!(self.active.replace(stamp).is_none(), "nested begin_input");
+            }
+            fn end_input(&mut self) {
+                let s = self.active.take().expect("end_input without begin_input");
+                self.recorded.push((s.kind, s.route, s.seq, s.recv, s.queued, s.dequeued));
+            }
+            fn input(&mut self, _: Event) {
+                if self.active.is_none() { self.untimed_calls += 1; }
+            }
+            fn input_motion(&mut self, _: Event, _: u64) {
+                if self.active.is_none() { self.untimed_calls += 1; }
+            }
+            fn button_at_motion(&mut self, _: f32, _: f32, _: Button, _: bool, _: u64, _: Option<bool>) -> Option<ClickSample> {
+                if self.active.is_none() { self.untimed_calls += 1; }
+                None
+            }
+            fn click(&mut self, _: Button, _: bool) -> Option<ClickSample> {
+                if self.active.is_none() { self.untimed_calls += 1; }
+                None
+            }
+            fn release_input(&mut self, _: Event) {
+                assert!(self.active.is_none(), "release_input must not be stamped");
+                self.untimed_calls += 1;
+            }
+            fn pointer_moved(&mut self) {
+                assert!(self.active.is_none(), "pointer_moved must run outside begin_input/end_input");
+            }
+        }
+
+        // 1. With clock = Some(test_clock), every measured variant is bracketed with route = "relay".
+        let timed = AgentInput { progress: None, feedback: None, clock: Some(test_clock) };
+        let mut backend = TimingBackend::default();
+        let cases = [
+            FastToAgent::Input { event: Event::PointerBy { dx: 1.0, dy: -2.0 }, motion_id: Some(11) },
+            FastToAgent::Input { event: Event::PointerTo { x: 0.5, y: 0.5 }, motion_id: Some(12) },
+            FastToAgent::Input { event: Event::Button { button: Button::Left, down: true }, motion_id: None },
+            FastToAgent::Input { event: Event::Button { button: Button::Left, down: false }, motion_id: None },
+            FastToAgent::Input { event: Event::Key { usage: 4, down: true }, motion_id: None },
+            FastToAgent::Input { event: Event::Key { usage: 4, down: false }, motion_id: None },
+            FastToAgent::Input { event: Event::Scroll { dx: 0.0, dy: 1.0 }, motion_id: None },
+            FastToAgent::ButtonAt { x: 0.25, y: 0.75, button: Button::Right, down: true, motion_id: 21, receipt: None, seq: 0 },
+            FastToAgent::Click { button: Button::Middle, probe: false, seq: 99 },
+            FastToAgent::Input { event: Event::Text("hi".into()), motion_id: None },
+            FastToAgent::ReleaseInput(Event::Key { usage: 4, down: false }),
+        ];
+        for msg in cases {
+            timed.dispatch(&mut backend, msg);
+        }
+        assert!(backend.active.is_none());
+        assert_eq!(backend.untimed_calls, 2); // Text + ReleaseInput
+        let summary: Vec<_> = backend.recorded.iter().map(|&(k, r, s, ..)| (k, r, s)).collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("rel", "relay", 11),
+                ("abs", "relay", 12),
+                ("button_down", "relay", 0),
+                ("button_up", "relay", 0),
+                ("key_down", "relay", 0),
+                ("key_up", "relay", 0),
+                ("scroll", "relay", 0),
+                ("button_at", "relay", 21),
+                ("click", "relay", 0),
+            ]
+        );
+        for &(_, _, _, recv, queued, dequeued) in &backend.recorded {
+            assert_eq!(recv, queued);
+            assert_eq!(queued, dequeued);
+            assert!(recv >= 100);
+        }
+
+        // 2. With clock = None, zero begin_input/end_input calls occur.
+        let untimed = AgentInput { progress: None, feedback: None, clock: None };
+        let mut plain_backend = TimingBackend::default();
+        untimed.dispatch(&mut plain_backend, FastToAgent::Input { event: Event::PointerBy { dx: 3.0, dy: 4.0 }, motion_id: Some(7) });
+        untimed.dispatch(&mut plain_backend, FastToAgent::Click { button: Button::Left, probe: false, seq: 1 });
+        assert!(plain_backend.recorded.is_empty());
+        assert_eq!(plain_backend.untimed_calls, 2);
+
+        // 3. End-to-end via Session::start / run_agent querying handler.input_clock().
+        struct TimedHandler {
+            stamps: mpsc::Sender<(&'static str, &'static str, u64)>,
+        }
+        struct ForwardingBackend(mpsc::Sender<(&'static str, &'static str, u64)>, Option<InputStamp>);
+        impl InputBackend for ForwardingBackend {
+            fn begin_input(&mut self, stamp: InputStamp) { self.1 = Some(stamp); }
+            fn end_input(&mut self) {
+                let s = self.1.take().unwrap();
+                let _ = self.0.send((s.kind, s.route, s.seq));
+            }
+            fn input(&mut self, _: Event) {}
+        }
+        impl HostHandler for TimedHandler {
+            fn connected(&mut self, _: &ClientInfo, _: Link) -> Result<Accept, String> {
+                Ok(Accept { mode: Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 8 }, width: 640, height: 480, refresh: 60, colour: "bt709".into(), sdr_white: 0, peak: 0 })
+            }
+            fn input_clock(&self) -> Option<fn() -> i64> { Some(test_clock) }
+            fn input_backend(&mut self) -> Option<Box<dyn InputBackend>> {
+                Some(Box::new(ForwardingBackend(self.stamps.clone(), None)))
+            }
+            fn keyframe(&mut self) {}
+            fn input(&mut self, _: Event) {}
+            fn left(&mut self) {}
+        }
+
+        let (agent_sock, mut daemon) = UnixStream::pair().unwrap();
+        daemon.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let (st_tx, st_rx) = mpsc::channel();
+        let handle = thread::spawn(move || run_agent(agent_sock, vec!["input".into()], TimedHandler { stamps: st_tx }));
+        assert!(matches!(ToDaemon::read(&mut daemon).unwrap(), Some(ToDaemon::Hello { .. })));
+
+        let display = Display { width: 640, height: 480, scale: 1.0, refresh: 60, placement: Default::default(), hdr: false, headroom: 0.0 };
+        let info = ClientInfo { name: "timed".into(), fingerprint: "fp".into(), display, decoders: vec![], cursor: false, unlock: None, attach_only: false, logged_in_here: false, frame_clock_us: None };
+        ToAgent::ClientV2 { info, elapsed_us: 0, input: InputConfig::default() }.write(&mut daemon).unwrap();
+        assert!(matches!(ToDaemon::read(&mut daemon).unwrap(), Some(ToDaemon::AcceptedFast(_))));
+        let mut fast = recv_fast_channel(&daemon).unwrap();
+
+        FastToAgent::Input { event: Event::PointerBy { dx: 5.0, dy: 0.0 }, motion_id: Some(42) }.write(&mut fast).unwrap();
+        assert_eq!(st_rx.recv_timeout(Duration::from_secs(2)).unwrap(), ("rel", "relay", 42));
+
+        daemon.shutdown(Shutdown::Write).unwrap();
+        while let Ok(Some(_)) = ToDaemon::read(&mut daemon) {}
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn agent_worker_runs_maintenance_when_idle_and_under_bursts() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct MaintainBackend {
+            interval: Duration,
+            input_delay: Duration,
+            maintains: Arc<AtomicUsize>,
+            inputs: Arc<AtomicUsize>,
+            saw_false: Arc<AtomicBool>,
+        }
+        impl InputBackend for MaintainBackend {
+            fn input(&mut self, _: Event) {
+                self.inputs.fetch_add(1, Ordering::Relaxed);
+                if !self.input_delay.is_zero() {
+                    thread::sleep(self.input_delay);
+                }
+            }
+            fn maintenance_interval(&self) -> Option<Duration> {
+                Some(self.interval)
+            }
+            fn maintain_input(&mut self, live: bool) {
+                if !live {
+                    self.saw_false.store(true, Ordering::Relaxed);
+                }
+                self.maintains.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let wait_until = |counter: &AtomicUsize, target: usize| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while counter.load(Ordering::Relaxed) < target {
+                assert!(Instant::now() < deadline, "timed out waiting for count {target}, got {}", counter.load(Ordering::Relaxed));
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+
+        // 1. InputSource::Main: idle ticks + non-starvation under continuous burst.
+        {
+            let maintains = Arc::new(AtomicUsize::new(0));
+            let inputs = Arc::new(AtomicUsize::new(0));
+            let saw_false = Arc::new(AtomicBool::new(false));
+            let backend = MaintainBackend {
+                interval: Duration::from_millis(12),
+                input_delay: Duration::from_millis(2),
+                maintains: maintains.clone(),
+                inputs: inputs.clone(),
+                saw_false: saw_false.clone(),
+            };
+            let worker = AgentWorker::start(Box::new(backend), AgentInput { progress: None, feedback: None, clock: None }, None).unwrap();
+
+            // Idle maintenance ticks fire.
+            wait_until(&maintains, 3);
+            let before_burst = maintains.load(Ordering::Relaxed);
+
+            // Continuous burst of 35 inputs (35 * 2 ms = 70 ms > 12 ms interval) must still tick maintenance.
+            for _ in 0..35 {
+                worker.enqueue(FastToAgent::Input { event: Event::PointerBy { dx: 1.0, dy: 0.0 }, motion_id: None }).unwrap();
+            }
+            wait_until(&inputs, 35);
+            assert!(
+                maintains.load(Ordering::Relaxed) >= before_burst + 2,
+                "main worker maintenance starved during burst: before={before_burst}, after={}",
+                maintains.load(Ordering::Relaxed),
+            );
+            assert!(!saw_false.load(Ordering::Relaxed));
+            worker.stop();
+        }
+
+        // 2. InputSource::Fast: idle ticks, buffered burst non-starvation, and partial-frame safety.
+        {
+            let (agent_fast, mut daemon_fast) = UnixStream::pair().unwrap();
+            let maintains = Arc::new(AtomicUsize::new(0));
+            let inputs = Arc::new(AtomicUsize::new(0));
+            let saw_false = Arc::new(AtomicBool::new(false));
+            let backend = MaintainBackend {
+                interval: Duration::from_millis(12),
+                input_delay: Duration::from_millis(2),
+                maintains: maintains.clone(),
+                inputs: inputs.clone(),
+                saw_false: saw_false.clone(),
+            };
+            let worker = AgentWorker::start(Box::new(backend), AgentInput { progress: None, feedback: None, clock: None }, Some(&agent_fast)).unwrap();
+
+            // Idle maintenance ticks fire on fast UnixStream socket.
+            wait_until(&maintains, 3);
+            let before_burst = maintains.load(Ordering::Relaxed);
+
+            // Write a contiguous burst of 35 frames at once so BufReader buffers multiple records
+            // in memory; maintenance must still fire while draining the in-memory buffer.
+            let mut burst = Vec::new();
+            let pkt = FastToAgent::Input { event: Event::PointerBy { dx: 2.0, dy: -1.0 }, motion_id: None };
+            for _ in 0..35 {
+                pkt.write(&mut burst).unwrap();
+            }
+            daemon_fast.write_all(&burst).unwrap();
+            wait_until(&inputs, 35);
+            assert!(
+                maintains.load(Ordering::Relaxed) >= before_burst + 2,
+                "fast worker maintenance starved during buffered burst: before={before_burst}, after={}",
+                maintains.load(Ordering::Relaxed),
+            );
+
+            // Split a single frame across a delay longer than the maintenance interval to verify
+            // fill_buf() clears SO_RCVTIMEO before FastToAgent::read (zero mid-record timeout).
+            let mut split_wire = Vec::new();
+            FastToAgent::Input { event: Event::Key { usage: 4, down: true }, motion_id: None }
+                .write(&mut split_wire)
+                .unwrap();
+            daemon_fast.write_all(&split_wire[..3]).unwrap();
+            thread::sleep(Duration::from_millis(40));
+            daemon_fast.write_all(&split_wire[3..]).unwrap();
+            wait_until(&inputs, 36);
+
+            // Maintenance ticks continue normally after the split frame.
+            let after_split = maintains.load(Ordering::Relaxed);
+            wait_until(&maintains, after_split + 2);
+            assert!(!saw_false.load(Ordering::Relaxed));
+            worker.stop();
+        }
     }
 }
