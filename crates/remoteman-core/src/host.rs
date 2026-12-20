@@ -59,6 +59,10 @@ pub struct InputConfig {
     /// understands `FastToDaemon::{Sound, Rumble}` over the fast socket. Defaults to `false`
     /// when talking to an older daemon.
     pub fast_media: bool,
+    /// Daemon->agent IPC flag (bit 7 of `ClientV2`'s flags byte): true only when the daemon
+    /// understands `ToDaemon::RequestUhid` and `ToAgent::{UhidGranted, UhidDenied, RevokeInput}`.
+    /// Defaults to `false` when talking to an older daemon.
+    pub uhid_ipc: bool,
 }
 
 pub struct HostOptions {
@@ -2152,7 +2156,7 @@ async fn serve_admitted(adm: Admitted, gate: Arc<Gate>, options: &HostOptions, c
             probe: std::env::var("RM_CURSOR_PROBE").as_deref() == Ok("1"),
         })),
     }));
-    let input = InputConfig { input_mode, absolute_motion, button_at, pointer_curve, click_feedback, fast_media: false };
+    let input = InputConfig { input_mode, absolute_motion, button_at, pointer_curve, click_feedback, fast_media: false, uhid_ipc: false };
     let link = Link {
         frames: frame_tx, cursor: cursor_tx, clock,
         clock_origin_us: clock_origin_us.clone(),

@@ -50,7 +50,9 @@ pub struct Settings {
     /// Shared lock-free latest normalized primary cursor position (`u64::MAX` when hidden/unset).
     pub last_cursor: Option<Arc<AtomicU64>>,
     /// Whether this display uses linear relative motion (`scale` -> `PointerCurve`) on scale changes.
-    pub linear_pointer_curve: bool,
+    /// Shared with the session so UHID can gate linear curve updates until flat accel is confirmed
+    /// (or permanent fallback to EIS/wlroots occurs).
+    pub linear_pointer_curve: Arc<AtomicBool>,
     /// Initial interactive gaming mode hint (updated live via [`Pipeline::set_gaming`]).
     pub gaming: bool,
     /// Initial smoothed path RTT in microseconds (updated live via [`Pipeline::set_rtt_us`]).
@@ -597,7 +599,7 @@ impl Pipeline {
                 Event::Scale(s) => {
                     tracing::info!(scale = s, "the compositor draws the monitor at this scale");
                     scale_w.store(s.to_bits(), Ordering::Relaxed);
-                    if linear_pointer_curve && link.wants_pointer_curve() && (s - last_curve_scale).abs() >= 0.01 {
+                    if linear_pointer_curve.load(Ordering::Acquire) && link.wants_pointer_curve() && (s - last_curve_scale).abs() >= 0.01 {
                         last_curve_scale = s;
                         if let Some(msg) = crate::session::pointer_curve_message(s.max(0.25), s, fps) {
                             link.send_message(msg);

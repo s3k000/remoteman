@@ -13,7 +13,7 @@ use std::net::Shutdown;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -53,7 +53,9 @@ pub const DIRECTWIRE: &str = "relay_directwire_v1";
 pub const WAN_IPC: &str = "relay_wan_v1";
 
 /// An agent offering this in Hello understands daemon-to-agent `/dev/uhid` FD handoff
-/// (`ToDaemon::RequestUhid`, `ToAgent::UhidGranted` + `SCM_RIGHTS`, `ToAgent::UhidDenied`).
+/// (`ToDaemon::RequestUhid`, `ToAgent::UhidGranted` + `SCM_RIGHTS`, `ToAgent::UhidDenied`,
+/// `ToAgent::RevokeInput`), enabled per session when bit 7 of `ClientV2`'s flags byte is set by
+/// the daemon.
 pub const UHID_IPC: &str = "relay_uhid_v1";
 
 /// Maximum number of `/dev/uhid` descriptors passed in a single handoff.
@@ -66,14 +68,32 @@ const UHID_RECV_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Clone, Debug)]
 pub struct UhidRequester {
     writer: Arc<Mutex<UnixStream>>,
+    supported: Arc<AtomicBool>,
 }
 
 impl UhidRequester {
     pub fn new(writer: Arc<Mutex<UnixStream>>) -> Self {
-        Self { writer }
+        Self {
+            writer,
+            supported: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn set_supported(&self, yes: bool) {
+        self.supported.store(yes, Ordering::Release);
+    }
+
+    pub fn is_supported(&self) -> bool {
+        self.supported.load(Ordering::Acquire)
     }
 
     pub fn request(&self, roles: u8) -> io::Result<()> {
+        if !self.is_supported() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "daemon does not support relay_uhid_v1",
+            ));
+        }
         ToDaemon::RequestUhid { roles }.write(&mut *self.writer.lock().unwrap())
     }
 }
@@ -599,7 +619,7 @@ impl ToAgent {
                 };
                 let flags = mode | (input.absolute_motion as u8) << 2 | (input.button_at as u8) << 3
                     | (input.pointer_curve as u8) << 4 | (input.click_feedback as u8) << 5
-                    | (input.fast_media as u8) << 6;
+                    | (input.fast_media as u8) << 6 | (input.uhid_ipc as u8) << 7;
                 put(w, 0x1A, &[&elapsed_us.to_le_bytes(), &[flags], &serde_json::to_vec(info)?])
             }
             ToAgent::Direct(input) => input.write(w),
@@ -641,6 +661,7 @@ impl ToAgent {
                     input_mode, absolute_motion: flags & 4 != 0, button_at: flags & 8 != 0,
                     pointer_curve: flags & 16 != 0, click_feedback: flags & 32 != 0,
                     fast_media: flags & 64 != 0,
+                    uhid_ipc: flags & 128 != 0,
                 };
                 ToAgent::ClientV2 { info: serde_json::from_slice(&b[9..])?, elapsed_us: number(&b), input }
             }
@@ -829,7 +850,10 @@ enum InputChannel {
 }
 
 enum InputSource {
-    Fast(BufReader<UnixStream>),
+    Fast {
+        reader: BufReader<UnixStream>,
+        current_timeout: Option<Duration>,
+    },
     Main(mpsc::Receiver<FastToAgent>),
 }
 
@@ -840,10 +864,38 @@ enum PollInput {
     Closed,
 }
 
+fn has_complete_fast_record(buf: &[u8]) -> bool {
+    if buf.len() < 4 {
+        return false;
+    }
+    let len = u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize;
+    len > 0 && buf.len() >= 4usize.saturating_add(len)
+}
+
+fn quantize_fast_timeout(wait: Duration) -> Duration {
+    let ms = ((wait.as_nanos() + 999_999) / 1_000_000).max(1) as u64;
+    Duration::from_millis(ms)
+}
+
+fn set_fast_timeout(
+    reader: &BufReader<UnixStream>,
+    current: &mut Option<Duration>,
+    want: Option<Duration>,
+) -> bool {
+    if *current == want {
+        return true;
+    }
+    if reader.get_ref().set_read_timeout(want).is_err() {
+        return false;
+    }
+    *current = want;
+    true
+}
+
 impl InputSource {
     fn next(&mut self) -> Option<FastToAgent> {
         match self {
-            Self::Fast(r) => FastToAgent::read(r).ok().flatten(),
+            Self::Fast { reader, .. } => FastToAgent::read(reader).ok().flatten(),
             Self::Main(rx) => rx.recv().ok(),
         }
     }
@@ -855,18 +907,15 @@ impl InputSource {
                 Err(mpsc::RecvTimeoutError::Timeout) => PollInput::Timeout,
                 Err(mpsc::RecvTimeoutError::Disconnected) => PollInput::Closed,
             },
-            Self::Fast(r) => {
-                if r.buffer().is_empty() {
-                    if r.get_ref().set_read_timeout(Some(wait)).is_err() {
+            Self::Fast { reader, current_timeout } => {
+                if reader.buffer().is_empty() {
+                    let want = Some(quantize_fast_timeout(wait));
+                    if !set_fast_timeout(reader, current_timeout, want) {
                         return PollInput::Closed;
                     }
-                    match r.fill_buf() {
+                    match reader.fill_buf() {
                         Ok(&[]) => return PollInput::Closed,
-                        Ok(_) => {
-                            if r.get_ref().set_read_timeout(None).is_err() {
-                                return PollInput::Closed;
-                            }
-                        }
+                        Ok(_) => {}
                         Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
                             return PollInput::Timeout;
                         }
@@ -874,7 +923,14 @@ impl InputSource {
                         Err(_) => return PollInput::Closed,
                     }
                 }
-                match FastToAgent::read(r) {
+                // Only clear SO_RCVTIMEO when the remaining record is incomplete in memory so
+                // FastToAgent::read never times out mid-record while complete frames skip setsockopt.
+                if !has_complete_fast_record(reader.buffer())
+                    && !set_fast_timeout(reader, current_timeout, None)
+                {
+                    return PollInput::Closed;
+                }
+                match FastToAgent::read(reader) {
                     Ok(Some(msg)) => PollInput::Message(msg),
                     Ok(None) | Err(_) => PollInput::Closed,
                 }
@@ -887,7 +943,9 @@ impl Drop for InputSource {
     fn drop(&mut self) {
         // A failed reader (including a backend panic) must wake the broker
         // even while the cursor writer still holds a copy of the socket.
-        if let Self::Fast(r) = self { let _ = r.get_ref().shutdown(Shutdown::Both); }
+        if let Self::Fast { reader, .. } = self {
+            let _ = reader.get_ref().shutdown(Shutdown::Both);
+        }
     }
 }
 
@@ -901,7 +959,13 @@ impl AgentWorker {
     fn start(mut backend: Box<dyn InputBackend>, input: AgentInput, fast: Option<&UnixStream>) -> io::Result<Self> {
         let (ready, paused) = mpsc::channel();
         let (channel, mut source) = match fast {
-            Some(s) => (InputChannel::Fast(s.try_clone()?), InputSource::Fast(BufReader::new(s.try_clone()?))),
+            Some(s) => (
+                InputChannel::Fast(s.try_clone()?),
+                InputSource::Fast {
+                    reader: BufReader::new(s.try_clone()?),
+                    current_timeout: None,
+                },
+            ),
             None => {
                 let (tx, rx) = mpsc::sync_channel(256);
                 (InputChannel::Main(tx), InputSource::Main(rx))
@@ -938,7 +1002,7 @@ impl AgentWorker {
                     // desktop has actually finished applying it.
                     let (resume, wait) = mpsc::channel();
                     if ready.send(resume).is_err() { break; }
-                    if matches!(source, InputSource::Fast(_)) { input.reply(FastToDaemon::FenceAck { seq }); }
+                    if matches!(source, InputSource::Fast { .. }) { input.reply(FastToDaemon::FenceAck { seq }); }
                     if wait.recv().is_err() { break; }
                 } else {
                     input.dispatch(&mut *backend, message);
@@ -976,6 +1040,7 @@ impl AgentWorker {
 
 struct Session {
     writer: Arc<Mutex<UnixStream>>,
+    uhid_requester: UhidRequester,
     // Blob IDs survive client changes. A file can still be draining after Left.
     blobs: Arc<std::sync::atomic::AtomicU32>,
     input: Option<AgentInput>,
@@ -986,6 +1051,7 @@ struct Session {
 
 impl Session {
     fn stop(&mut self, handler: &mut dyn HostHandler) {
+        self.uhid_requester.set_supported(false);
         self.link = None;
         if self.input.take().is_none() { return; }
         if let Some(worker) = self.worker.take() { worker.stop(); }
@@ -1004,6 +1070,7 @@ impl Session {
 
     fn start(&mut self, handler: &mut dyn HostHandler, info: ClientInfo, elapsed_us: u64, config: Option<InputConfig>) -> Result<()> {
         self.stop(handler);
+        self.uhid_requester.set_supported(config.is_some_and(|c| c.uhid_ipc));
         let (mut link, end) = Link::agent_pipe(elapsed_us, info.frame_clock_us, config.unwrap_or_default());
         let feedback = config.map(|_| {
             let (tx, rx) = mpsc::channel();
@@ -1016,6 +1083,7 @@ impl Session {
         let accept = match handler.connected(&info, link) {
             Ok(accept) => accept,
             Err(why) => {
+                self.uhid_requester.set_supported(false);
                 ToDaemon::Refused(why).write(&mut *self.writer.lock().unwrap())?;
                 return Ok(());
             }
@@ -1202,8 +1270,9 @@ pub fn run_agent(socket: UnixStream, mut features: Vec<String>, mut handler: imp
         features.push(WAN_IPC.into());
     }
     ToDaemon::Hello { features }.write(&mut *writer.lock().unwrap()).context("say hello to the daemon")?;
-    handler.attach_uhid_requester(UhidRequester::new(writer.clone()));
-    let mut session = Session { writer, blobs: Arc::default(), input: None, link: None, worker: None, carrying: Vec::new() };
+    let uhid_requester = UhidRequester::new(writer.clone());
+    handler.attach_uhid_requester(uhid_requester.clone());
+    let mut session = Session { writer, uhid_requester, blobs: Arc::default(), input: None, link: None, worker: None, carrying: Vec::new() };
     let result = session.serve(&mut reader, &mut handler);
     // Also end any writes still in progress when the daemon went away.
     let _ = reader.shutdown(Shutdown::Both);
@@ -1215,7 +1284,6 @@ pub fn run_agent(socket: UnixStream, mut features: Vec<String>, mut handler: imp
 mod tests {
     use super::*;
     use crate::{Chroma, Codec, Display, Mode};
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn primary_frame_timing_survives_ipc_and_legacy_frames_keep_their_layout() {
@@ -1772,8 +1840,16 @@ mod tests {
         ToAgent::UhidDenied { reason: "ignored while idle".into() }.write(&mut daemon).unwrap();
         ToAgent::RevokeInput.write(&mut daemon).unwrap();
 
-        // Now connect a client: Accepted MUST arrive strictly BEFORE RequestUhid!
-        client("first", 320).write(&mut daemon).unwrap();
+        // Now connect a UHID-capable client: Accepted MUST arrive strictly BEFORE RequestUhid!
+        let client_uhid = |name: &str, width: u32| {
+            let display = Display { width, height: 2, scale: 1.0, refresh: 120, placement: Default::default(), hdr: false, headroom: 0.0 };
+            ToAgent::ClientV2 {
+                info: ClientInfo { name: name.into(), fingerprint: "f".into(), display, decoders: vec![], cursor: false, unlock: None, attach_only: false, logged_in_here: false, frame_clock_us: None },
+                elapsed_us: 5,
+                input: InputConfig { uhid_ipc: true, ..InputConfig::default() },
+            }
+        };
+        client_uhid("first", 320).write(&mut daemon).unwrap();
         assert!(matches!(ToDaemon::read(&mut daemon).unwrap(), Some(ToDaemon::Accepted(a)) if a.width == 320));
         assert!(matches!(ToDaemon::read(&mut daemon).unwrap(), Some(ToDaemon::RequestUhid { roles: 0b111 })));
 
@@ -1800,7 +1876,7 @@ mod tests {
         send_uhid_fds(&daemon, &late_fds).unwrap();
         ToAgent::RevokeInput.write(&mut daemon).unwrap();
 
-        client("second", 640).write(&mut daemon).unwrap();
+        client_uhid("second", 640).write(&mut daemon).unwrap();
         assert!(matches!(ToDaemon::read(&mut daemon).unwrap(), Some(ToDaemon::Accepted(a)) if a.width == 640));
         assert!(matches!(ToDaemon::read(&mut daemon).unwrap(), Some(ToDaemon::RequestUhid { roles: 0b111 })));
 
@@ -1868,7 +1944,7 @@ mod tests {
 
         let display = Display { width: 640, height: 480, scale: 1.0, refresh: 60, placement: Default::default(), hdr: false, headroom: 0.0 };
         let info = ClientInfo { name: "fast".into(), fingerprint: "fp".into(), display, decoders: vec![], cursor: false, unlock: None, attach_only: false, logged_in_here: false, frame_clock_us: None };
-        ToAgent::ClientV2 { info, elapsed_us: 0, input: InputConfig::default() }.write(&mut daemon).unwrap();
+        ToAgent::ClientV2 { info, elapsed_us: 0, input: InputConfig { uhid_ipc: true, ..InputConfig::default() } }.write(&mut daemon).unwrap();
 
         // AcceptedFast + fast-channel SCM_RIGHTS MUST arrive BEFORE any RequestUhid!
         assert!(matches!(ToDaemon::read(&mut daemon).unwrap(), Some(ToDaemon::AcceptedFast(a)) if a.width == 640));
@@ -2151,5 +2227,147 @@ mod tests {
             assert!(!saw_false.load(Ordering::Relaxed));
             worker.stop();
         }
+    }
+
+    #[test]
+    fn legacy_daemon_without_uhid_ipc_flag_never_receives_request_uhid() {
+        // Verify bit 7 round-trips cleanly alongside all other ClientV2 flags.
+        let display = Display { width: 640, height: 480, scale: 1.0, refresh: 60, placement: Default::default(), hdr: false, headroom: 0.0 };
+        let base_info = ClientInfo { name: "legacy".into(), fingerprint: "fp".into(), display, decoders: vec![], cursor: false, unlock: None, attach_only: false, logged_in_here: false, frame_clock_us: None };
+        for (fast_media, uhid_ipc) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut wire = Vec::new();
+            let input = InputConfig {
+                input_mode: InputMode::Clicks,
+                absolute_motion: true,
+                button_at: true,
+                pointer_curve: true,
+                click_feedback: true,
+                fast_media,
+                uhid_ipc,
+            };
+            ToAgent::ClientV2 { info: base_info.clone(), elapsed_us: 42, input }.write(&mut wire).unwrap();
+            let flags = wire[13];
+            assert_eq!(flags & 64 != 0, fast_media);
+            assert_eq!(flags & 128 != 0, uhid_ipc);
+            let Some(ToAgent::ClientV2 { input: decoded, .. }) = ToAgent::read(&mut &wire[..]).unwrap() else {
+                panic!("expected ClientV2");
+            };
+            assert_eq!(decoded, input);
+        }
+
+        struct UpgradeCompatAgent {
+            req: Option<UhidRequester>,
+            events: mpsc::Sender<String>,
+        }
+        impl HostHandler for UpgradeCompatAgent {
+            fn attach_uhid_requester(&mut self, requester: UhidRequester) {
+                assert!(!requester.is_supported(), "requester must default to unsupported");
+                self.req = Some(requester);
+            }
+            fn connected(&mut self, _: &ClientInfo, link: Link) -> Result<Accept, String> {
+                let req = self.req.as_ref().unwrap();
+                assert_eq!(req.is_supported(), link.input_config().uhid_ipc);
+                let _ = self.events.send(format!("connected:{}", req.is_supported()));
+                Ok(Accept { mode: Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 8 }, width: 640, height: 480, refresh: 60, colour: "bt709".into(), sdr_white: 0, peak: 0 })
+            }
+            fn accepted(&mut self) {
+                let req = self.req.as_ref().unwrap();
+                let res = req.request(0b111);
+                let label = match res {
+                    Ok(()) => "sent".to_owned(),
+                    Err(e) => format!("err:{:?}", e.kind()),
+                };
+                let _ = self.events.send(format!("accepted:{}:{label}", req.is_supported()));
+            }
+            fn keyframe(&mut self) {}
+            fn input(&mut self, _: Event) {}
+            fn left(&mut self) {
+                let req = self.req.as_ref().unwrap();
+                let _ = self.events.send(format!("left:{}", req.is_supported()));
+            }
+        }
+
+        let (agent_sock, mut daemon) = UnixStream::pair().unwrap();
+        daemon.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            run_agent(agent_sock, vec!["input".into()], UpgradeCompatAgent { req: None, events: tx })
+        });
+        assert!(matches!(ToDaemon::read(&mut daemon).unwrap(), Some(ToDaemon::Hello { .. })));
+
+        // Legacy daemon sends ClientV2 with bit 7 = 0 (`uhid_ipc: false`): agent sees
+        // `is_supported() == false`, `request()` returns `Unsupported`, and NEVER writes 0x23.
+        ToAgent::ClientV2 { info: base_info.clone(), elapsed_us: 0, input: InputConfig::default() }
+            .write(&mut daemon)
+            .unwrap();
+        assert!(matches!(ToDaemon::read(&mut daemon).unwrap(), Some(ToDaemon::Accepted(_))));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "connected:false");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "accepted:false:err:Unsupported");
+
+        daemon.set_read_timeout(Some(Duration::from_millis(80))).unwrap();
+        assert!(
+            matches!(ToDaemon::read(&mut daemon), Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)),
+            "agent must never write 0x23 RequestUhid to a legacy daemon"
+        );
+        daemon.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+
+        // Upgraded daemon sending ClientV2 with bit 7 = 1 (`uhid_ipc: true`) enables RequestUhid,
+        // and Left resets `is_supported()` back to false.
+        ToAgent::Left.write(&mut daemon).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "left:false");
+
+        ToAgent::ClientV2 {
+            info: base_info,
+            elapsed_us: 0,
+            input: InputConfig { uhid_ipc: true, ..InputConfig::default() },
+        }
+        .write(&mut daemon)
+        .unwrap();
+        assert!(matches!(ToDaemon::read(&mut daemon).unwrap(), Some(ToDaemon::Accepted(_))));
+        assert!(matches!(ToDaemon::read(&mut daemon).unwrap(), Some(ToDaemon::RequestUhid { roles: 0b111 })));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "connected:true");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "accepted:true:sent");
+
+        ToAgent::Left.write(&mut daemon).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "left:false");
+
+        let _ = daemon.shutdown(Shutdown::Write);
+        while let Ok(Some(_)) = ToDaemon::read(&mut daemon) {}
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn fast_input_source_caches_timeout_across_complete_frames_and_clears_on_partial() {
+        let (agent_fast, mut daemon_fast) = UnixStream::pair().unwrap();
+        let mut source = InputSource::Fast {
+            reader: BufReader::new(agent_fast),
+            current_timeout: None,
+        };
+        let pkt = FastToAgent::Input { event: Event::PointerBy { dx: 1.0, dy: -1.0 }, motion_id: None };
+        let mut wire = Vec::new();
+        pkt.write(&mut wire).unwrap();
+
+        // Complete record in memory: timeout is set once and stays cached without clearing to None.
+        daemon_fast.write_all(&wire).unwrap();
+        assert!(matches!(source.next_timeout(Duration::from_millis(12)), PollInput::Message(_)));
+        let InputSource::Fast { current_timeout, .. } = &source else { unreachable!() };
+        assert_eq!(*current_timeout, Some(Duration::from_millis(12)));
+
+        // Second complete frame with same quantized wait keeps the exact cached timeout.
+        daemon_fast.write_all(&wire).unwrap();
+        assert!(matches!(source.next_timeout(Duration::from_micros(11_500)), PollInput::Message(_)));
+        let InputSource::Fast { current_timeout, .. } = &source else { unreachable!() };
+        assert_eq!(*current_timeout, Some(Duration::from_millis(12)));
+
+        // Partial record clears SO_RCVTIMEO to None before completing FastToAgent::read.
+        daemon_fast.write_all(&wire[..3]).unwrap();
+        let writer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(25));
+            daemon_fast.write_all(&wire[3..]).unwrap();
+        });
+        assert!(matches!(source.next_timeout(Duration::from_millis(10)), PollInput::Message(_)));
+        let InputSource::Fast { current_timeout, .. } = &source else { unreachable!() };
+        assert_eq!(*current_timeout, None);
+        writer.join().unwrap();
     }
 }

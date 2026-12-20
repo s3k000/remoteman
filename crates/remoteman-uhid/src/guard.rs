@@ -21,8 +21,9 @@ pub const MAINTAIN_INTERVAL: Duration = Duration::from_millis(100);
 /// Deadman timer for held UHID inputs (keys, consumer buttons, mouse buttons).
 ///
 /// Only armed while at least one input is held. Once a rejection occurs while
-/// inputs are held, the guard enters `release_only` mode without extending the
-/// deadline; normal operation resumes only after all held inputs are released.
+/// inputs are held, the guard enters `release_only` mode so input activity does
+/// not extend the deadline, while healthy worker keepalive ticks still renew
+/// the lease; normal operation resumes only after all held inputs are released.
 #[derive(Debug, Clone)]
 pub struct HoldGuard {
     held_since: Option<Instant>,
@@ -47,7 +48,7 @@ impl HoldGuard {
         }
     }
 
-    /// Updates the guard after an accepted report or healthy keepalive tick.
+    /// Updates the guard after an accepted input report.
     ///
     /// - When `!any_held`: disarms the timer and clears `release_only`.
     /// - When `any_held`: arms `held_since` if needed and renews `last_renewed`
@@ -65,6 +66,26 @@ impl HoldGuard {
         if !self.release_only {
             self.last_renewed = Some(now);
         }
+    }
+
+    /// Renews the deadman lease on a healthy worker keepalive tick, including
+    /// while `release_only` is active so a user holding modifiers after a
+    /// refused combo does not trigger spurious device teardown.
+    ///
+    /// - When `!any_held`: disarms the timer and clears `release_only`.
+    /// - When `any_held`: arms `held_since` if needed and renews `last_renewed`
+    ///   while preserving `release_only`.
+    pub fn renew_keepalive(&mut self, now: Instant, any_held: bool) {
+        if !any_held {
+            self.held_since = None;
+            self.last_renewed = None;
+            self.release_only = false;
+            return;
+        }
+        if self.held_since.is_none() {
+            self.held_since = Some(now);
+        }
+        self.last_renewed = Some(now);
     }
 
     /// Marks the guard as `release_only` if any input is currently held,
@@ -281,6 +302,41 @@ mod tests {
 
         // Releasing everything clears release_only and disarms.
         guard.on_activity(t1 + Duration::from_millis(50), false);
+        assert!(!guard.is_release_only());
+        assert_eq!(guard.held_since(), None);
+        assert_eq!(guard.last_renewed(), None);
+    }
+
+    #[test]
+    fn hold_guard_renew_keepalive_keeps_release_only_alive_and_disarms_when_idle() {
+        let mut guard = HoldGuard::new();
+        let t0 = Instant::now();
+
+        guard.on_activity(t0, true);
+        guard.on_rejected_while_held(true);
+        assert!(guard.is_release_only());
+
+        // Healthy keepalive renews last_renewed past 2s without leaving release_only.
+        let t1 = t0 + Duration::from_secs(1);
+        guard.renew_keepalive(t1, true);
+        assert!(guard.is_release_only());
+        assert_eq!(guard.held_since(), Some(t0));
+        assert_eq!(guard.last_renewed(), Some(t1));
+
+        let t2 = t0 + Duration::from_secs(2);
+        assert!(!guard.check_expired(t2, true));
+        guard.renew_keepalive(t2, true);
+        assert!(guard.is_release_only());
+
+        let t3 = t0 + Duration::from_millis(2500);
+        assert!(!guard.check_expired(t3, true));
+        assert!(guard.is_release_only());
+
+        // Without further keepalive, lease still expires 2s after last renewal.
+        assert!(guard.check_expired(t2 + LEASE_TIMEOUT, true));
+
+        // Keepalive while idle disarms and clears release_only.
+        guard.renew_keepalive(t3, false);
         assert!(!guard.is_release_only());
         assert_eq!(guard.held_since(), None);
         assert_eq!(guard.last_renewed(), None);

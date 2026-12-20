@@ -27,8 +27,8 @@ pub enum RouteOutcome {
     /// (for example, `Text`, `Touch`, `Pen`, `Gamepad`, `Display`, unsupported
     /// key usages, or absolute pointer events in hybrid mode).
     Fallback,
-    /// Event was refused for safety (for example, `Ctrl+Alt+Del`, non-finite
-    /// coordinates or out-of-range deltas, or a new press while in
+    /// Event was refused for safety (for example, `Ctrl+Alt+Del`, `Alt+SysRq`,
+    /// non-finite coordinates or out-of-range deltas, or a new press while in
     /// `release_only` mode). Must NOT be replayed or forwarded.
     Refused,
     /// A UHID I/O, channel-liveness, or deadman lease failure occurred. The
@@ -140,6 +140,12 @@ impl UhidDeviceSet {
         self.abs_pointer.is_some()
     }
 
+    /// Returns the `uniq` string of the relative mouse device, used for
+    /// compositor per-device settings (e.g., KWin flat pointer acceleration).
+    pub fn mouse_uniq(&self) -> Option<&str> {
+        self.mouse.as_deref().map(UhidChannel::uniq)
+    }
+
     /// Returns the `uniq` string of the dedicated absolute pointer device,
     /// used for compositor output binding (e.g., KWin D-Bus `outputName`).
     pub fn abs_uniq(&self) -> Option<&str> {
@@ -188,6 +194,25 @@ impl UhidDeviceSet {
                 .abs_pointer
                 .as_deref()
                 .is_none_or(UhidChannel::is_alive)
+    }
+
+    /// Returns `true` iff this set has not been destroyed, at least one channel
+    /// is attached, and every attached channel reports `is_opened() == true`.
+    pub fn is_opened(&self) -> bool {
+        if self.destroyed {
+            return false;
+        }
+        let any_present =
+            self.mouse.is_some() || self.keyboard.is_some() || self.abs_pointer.is_some();
+        if !any_present {
+            return false;
+        }
+        self.mouse.as_deref().is_none_or(UhidChannel::is_opened)
+            && self.keyboard.as_deref().is_none_or(UhidChannel::is_opened)
+            && self
+                .abs_pointer
+                .as_deref()
+                .is_none_or(UhidChannel::is_opened)
     }
 
     /// Routes one protocol input event through the UHID device set using the
@@ -263,7 +288,7 @@ impl UhidDeviceSet {
             return false;
         }
         if keepalive {
-            self.guard.on_activity(now, held);
+            self.guard.renew_keepalive(now, held);
         }
         status.set_multiplier(self.wheel_multiplier());
         true
@@ -413,7 +438,7 @@ impl UhidDeviceSet {
         let update = match self.keyboard_state.apply_key(usage, down) {
             Ok(update) => update,
             Err(crate::types::Error::UnsupportedUsage(_)) => return RouteOutcome::Fallback,
-            Err(crate::types::Error::CtrlAltDelRefused) => {
+            Err(crate::types::Error::CtrlAltDelRefused | crate::types::Error::SysRqRefused) => {
                 self.guard.on_rejected_while_held(self.any_held());
                 return RouteOutcome::Refused;
             }
@@ -699,6 +724,10 @@ mod tests {
 
         fn is_started(&self) -> bool {
             self.mock.is_started()
+        }
+
+        fn is_opened(&self) -> bool {
+            self.mock.is_opened()
         }
 
         fn is_alive(&self) -> bool {
@@ -1412,5 +1441,163 @@ mod tests {
         assert_eq!(last[1], 0x00);
         assert_eq!(u16::from_le_bytes([last[2], last[3]]), 32767);
         assert_eq!(u16::from_le_bytes([last[4], last[5]]), 0);
+    }
+
+    #[test]
+    fn sysrq_is_refused_while_alt_prtsc_succeeds_and_release_only_survives_keepalive() {
+        let (mut set, _mouse, kb, _ops) = make_hybrid_set();
+        let status = StatusTracker::new(InputBackendMode::Uhid);
+        let t0 = Instant::now();
+
+        // Alt + PrintScreen alone succeeds (active-window screenshot).
+        assert_eq!(
+            set.inject_at(&Event::Key { usage: 0xE2, down: true }, false, t0, &status),
+            RouteOutcome::Handled
+        );
+        assert_eq!(
+            set.inject_at(&Event::Key { usage: 0x46, down: true }, false, t0, &status),
+            RouteOutcome::Handled
+        );
+        assert_eq!(
+            set.inject_at(&Event::Key { usage: 0x46, down: false }, false, t0, &status),
+            RouteOutcome::Handled
+        );
+        assert_eq!(
+            set.inject_at(&Event::Key { usage: 0xE2, down: false }, false, t0, &status),
+            RouteOutcome::Handled
+        );
+        assert!(!set.any_held());
+
+        // Alt + PrintScreen + H/B, Alt + H + PrintScreen, PrintScreen + H + Alt all refuse.
+        for [k1, k2, k3] in [
+            [0xE2u16, 0x46, 0x0B],
+            [0xE2, 0x46, 0x05],
+            [0xE2, 0x0B, 0x46],
+            [0x46, 0x0B, 0xE2],
+        ] {
+            let t_case = t0 + Duration::from_millis(10);
+            assert_eq!(
+                set.inject_at(&Event::Key { usage: k1, down: true }, false, t_case, &status),
+                RouteOutcome::Handled
+            );
+            assert_eq!(
+                set.inject_at(&Event::Key { usage: k2, down: true }, false, t_case, &status),
+                RouteOutcome::Handled
+            );
+            let before = kb.reports().len();
+            assert_eq!(
+                set.inject_at(&Event::Key { usage: k3, down: true }, false, t_case, &status),
+                RouteOutcome::Refused
+            );
+            assert_eq!(kb.reports().len(), before);
+
+            // Healthy keepalive keeps UHID alive past 2s during release_only.
+            assert!(set.maintain(t_case + Duration::from_secs(1), true, &status));
+            assert!(set.maintain(t_case + Duration::from_secs(2), true, &status));
+            assert!(set.maintain(t_case + Duration::from_millis(2500), true, &status));
+            assert!(set.is_alive());
+
+            // Still in release_only: new key presses remain refused until held keys release.
+            assert_eq!(
+                set.inject_at(
+                    &Event::Key { usage: 0x04, down: true },
+                    false,
+                    t_case + Duration::from_millis(2600),
+                    &status
+                ),
+                RouteOutcome::Refused
+            );
+
+            assert_eq!(
+                set.inject_at(
+                    &Event::Key { usage: k2, down: false },
+                    false,
+                    t_case + Duration::from_millis(2700),
+                    &status
+                ),
+                RouteOutcome::Handled
+            );
+            assert_eq!(
+                set.inject_at(
+                    &Event::Key { usage: k1, down: false },
+                    false,
+                    t_case + Duration::from_millis(2800),
+                    &status
+                ),
+                RouteOutcome::Handled
+            );
+            assert!(!set.any_held());
+            assert_eq!(
+                set.inject_at(
+                    &Event::Key { usage: 0x04, down: true },
+                    false,
+                    t_case + Duration::from_millis(2900),
+                    &status
+                ),
+                RouteOutcome::Handled
+            );
+            assert_eq!(
+                set.inject_at(
+                    &Event::Key { usage: 0x04, down: false },
+                    false,
+                    t_case + Duration::from_millis(2950),
+                    &status
+                ),
+                RouteOutcome::Handled
+            );
+        }
+
+        // Without keepalive, release_only still expires at LEASE_TIMEOUT.
+        let t_exp = t0 + Duration::from_secs(10);
+        assert_eq!(
+            set.inject_at(&Event::Key { usage: 0xE2, down: true }, false, t_exp, &status),
+            RouteOutcome::Handled
+        );
+        assert_eq!(
+            set.inject_at(&Event::Key { usage: 0x46, down: true }, false, t_exp, &status),
+            RouteOutcome::Handled
+        );
+        assert_eq!(
+            set.inject_at(&Event::Key { usage: 0x0B, down: true }, false, t_exp, &status),
+            RouteOutcome::Refused
+        );
+        assert!(set.maintain(t_exp + Duration::from_secs(1), false, &status));
+        assert!(!set.maintain(t_exp + LEASE_TIMEOUT, false, &status));
+        assert!(!set.is_alive());
+        assert_eq!(status.snapshot().reason.as_deref(), Some("lease-expired"));
+    }
+
+    #[test]
+    fn is_opened_and_mouse_uniq_reflect_attached_channels() {
+        use crate::uapi::{UHID_CLOSE, UHID_OPEN};
+
+        let empty = UhidDeviceSet::from_channels(None, None, None);
+        assert!(!empty.is_opened());
+        assert_eq!(empty.mouse_uniq(), None);
+        assert_eq!(empty.abs_uniq(), None);
+
+        let (mut set, mouse, kb, abs, _ops) = make_full_set();
+        assert!(set.is_opened());
+        assert_eq!(set.mouse_uniq(), Some(mouse.uniq()));
+        assert_eq!(set.abs_uniq(), Some(abs.uniq()));
+        assert_ne!(set.mouse_uniq(), set.abs_uniq());
+
+        mouse.set_opened(false);
+        assert!(!set.is_opened());
+        mouse.set_opened(true);
+        assert!(set.is_opened());
+
+        kb.set_opened(false);
+        assert!(!set.is_opened());
+        assert!(kb.simulate_kernel_event(&UHID_OPEN.to_ne_bytes()).is_none());
+        assert!(set.is_opened());
+
+        assert!(abs.simulate_kernel_event(&UHID_CLOSE.to_ne_bytes()).is_none());
+        assert!(!set.is_opened());
+        assert!(abs.simulate_kernel_event(&UHID_OPEN.to_ne_bytes()).is_none());
+        assert!(set.is_opened());
+
+        set.release_all_and_destroy();
+        assert!(!set.is_opened());
     }
 }

@@ -15,12 +15,13 @@ use remoteman_uhid::descriptor::{
 };
 use remoteman_uhid::guard::LEASE_TIMEOUT;
 use remoteman_uhid::io::MockUhidChannel;
-use remoteman_uhid::report::KeyboardState;
+use remoteman_uhid::report::{KeyboardState, normalized_to_abs15};
 use remoteman_uhid::types::WHEEL_HI_RES_MULTIPLIER;
 use remoteman_uhid::uapi::{
-    DecodedEvent, HID_MAX_DESCRIPTOR_SIZE, UHID_DATA_MAX, UHID_EVENT_SIZE, UHID_FEATURE_REPORT,
-    UHID_GET_REPORT, UHID_GET_REPORT_REPLY, UHID_INPUT_REPORT, UHID_OUTPUT, UHID_OUTPUT_REPORT,
-    UHID_SET_REPORT, UHID_SET_REPORT_REPLY, decode_event,
+    DecodedEvent, HID_MAX_DESCRIPTOR_SIZE, UHID_CLOSE, UHID_DATA_MAX, UHID_EVENT_SIZE,
+    UHID_FEATURE_REPORT, UHID_GET_REPORT, UHID_GET_REPORT_REPLY, UHID_INPUT_REPORT, UHID_OPEN,
+    UHID_OUTPUT, UHID_OUTPUT_REPORT, UHID_SET_REPORT, UHID_SET_REPORT_REPLY, UHID_STOP,
+    decode_event,
 };
 use remoteman_uhid::validator::validate_descriptor;
 use remoteman_uhid::{
@@ -113,6 +114,10 @@ impl UhidChannel for RecordingChannel {
 
     fn is_started(&self) -> bool {
         self.mock.is_started()
+    }
+
+    fn is_opened(&self) -> bool {
+        self.mock.is_opened()
     }
 
     fn is_alive(&self) -> bool {
@@ -243,6 +248,32 @@ fn assert_no_ctrl_alt_del_report(reports: &[Vec<u8>]) {
                 !(has_ctrl && has_alt && (has_del || has_kp_del)),
                 "Ctrl+Alt+Del simultaneously set in keyboard report: {report:02x?}"
             );
+        }
+    }
+}
+
+fn assert_no_sysrq_report(reports: &[Vec<u8>]) {
+    const PRTSC_IDX: usize = 0x46 >> 3;
+    const PRTSC_MASK: u8 = 1u8 << (0x46 & 7);
+    for report in reports {
+        if report.first() == Some(&KEYBOARD_REPORT_ID) {
+            assert_eq!(report.len(), KEYBOARD_REPORT_LEN);
+            let has_alt = (report[1] & 0x44) != 0;
+            let has_prtsc = (report[2 + PRTSC_IDX] & PRTSC_MASK) != 0;
+            if has_alt && has_prtsc {
+                let other_non_modifier = report[2..].iter().enumerate().any(|(idx, &byte)| {
+                    let masked = if idx == PRTSC_IDX {
+                        byte & !PRTSC_MASK
+                    } else {
+                        byte
+                    };
+                    masked != 0
+                });
+                assert!(
+                    !other_non_modifier,
+                    "Alt+SysRq+key simultaneously set in keyboard report: {report:02x?}"
+                );
+            }
         }
     }
 }
@@ -686,7 +717,7 @@ fn nkro_12_simultaneous_keys_abrupt_disconnect_releases_in_strict_order() {
                 assert_eq!(id, ABS_POINTER_REPORT_ID);
                 assert_eq!(buttons, 0, "abs buttons must be released to 0");
                 // Coordinates preserved at last known position (0.75, 0.25), not snapped to 0.
-                assert_eq!((x, y), (24575, 8192));
+                assert_eq!((x, y), (24576, 8192));
             }
             other => panic!("expected AbsPointer neutral release third, got {other:?}"),
         }
@@ -1193,6 +1224,7 @@ fn boundary_and_fuzz_inputs_never_panic_or_emit_invalid_hid() {
         assert_valid_keyboard_or_consumer_report(rep);
     }
     assert_no_ctrl_alt_del_report(&all_kb_reports);
+    assert_no_sysrq_report(&all_kb_reports);
 
     // 5. Random/adversarial buffers fed to uapi::decode_event and validator::validate_descriptor.
     let mut rng = XorShift64::new(0xD1EC_7F02_5EED_CAFE);
@@ -2262,6 +2294,193 @@ fn ctrl_alt_kp_delete_blocked_in_all_press_orders() {
                 assert_eq!(kb.mock.reports().len(), reports_before);
                 assert_no_ctrl_alt_del_report(&kb.mock.reports());
             }
+        }
+    }
+}
+
+#[test]
+fn magic_sysrq_blocked_in_every_order_while_alt_prtsc_preserved() {
+    let alts = [0xE2u16, 0xE6u16];
+    let prtsc = 0x46u16;
+    let cmds = [0x0Bu16, 0x05, 0x15, 0x08, 0x0C, 0x16, 0x18, 0x12]; // H, B, R, E, I, S, U, O
+
+    for &alt in &alts {
+        // Alt+PrtSc alone succeeds and emits both reports.
+        let (mut set, _mouse, kb, _abs, _ops) = make_full_set("alt-prtsc");
+        let status = StatusTracker::new(InputBackendMode::UhidFull);
+        assert_eq!(
+            set.inject(&Event::Key { usage: alt, down: true }, true, &status),
+            RouteOutcome::Handled
+        );
+        assert_eq!(
+            set.inject(&Event::Key { usage: prtsc, down: true }, true, &status),
+            RouteOutcome::Handled
+        );
+        assert_eq!(kb.mock.reports().len(), 2);
+        assert_eq!(
+            set.inject(&Event::Key { usage: prtsc, down: false }, true, &status),
+            RouteOutcome::Handled
+        );
+        assert_eq!(
+            set.inject(&Event::Key { usage: alt, down: false }, true, &status),
+            RouteOutcome::Handled
+        );
+        assert!(!set.any_held());
+        assert_no_sysrq_report(&kb.mock.reports());
+
+        // Completing Alt+PrtSc+cmd in any order is refused and enters release_only.
+        for &cmd in &cmds {
+            for [k1, k2, k3] in [
+                [alt, prtsc, cmd],
+                [prtsc, alt, cmd],
+                [alt, cmd, prtsc],
+                [cmd, alt, prtsc],
+                [prtsc, cmd, alt],
+                [cmd, prtsc, alt],
+            ] {
+                let (mut set, _mouse, kb, _abs, _ops) = make_full_set("sysrq-guard");
+                let status = StatusTracker::new(InputBackendMode::UhidFull);
+
+                assert_eq!(
+                    set.inject(&Event::Key { usage: k1, down: true }, true, &status),
+                    RouteOutcome::Handled
+                );
+                assert_eq!(
+                    set.inject(&Event::Key { usage: k2, down: true }, true, &status),
+                    RouteOutcome::Handled
+                );
+                let reports_before = kb.mock.reports().len();
+                assert_eq!(
+                    set.inject(&Event::Key { usage: k3, down: true }, true, &status),
+                    RouteOutcome::Refused,
+                    "Alt+SysRq must be refused for [{k1:#x}, {k2:#x}, {k3:#x}]"
+                );
+                assert_eq!(kb.mock.reports().len(), reports_before);
+
+                // In release_only mode, new presses are refused until held keys are released.
+                assert_eq!(
+                    set.inject(&Event::Key { usage: 0x04, down: true }, true, &status),
+                    RouteOutcome::Refused
+                );
+                assert_eq!(
+                    set.inject(&Event::Key { usage: k2, down: false }, true, &status),
+                    RouteOutcome::Handled
+                );
+                assert_eq!(
+                    set.inject(&Event::Key { usage: k1, down: false }, true, &status),
+                    RouteOutcome::Handled
+                );
+                assert!(!set.any_held());
+                assert_eq!(
+                    set.inject(&Event::Key { usage: 0x04, down: true }, true, &status),
+                    RouteOutcome::Handled
+                );
+                assert_no_sysrq_report(&kb.mock.reports());
+            }
+        }
+    }
+}
+
+#[test]
+fn release_only_survives_healthy_keepalive_and_expires_without_keepalive() {
+    for [k1, k2, k3] in [[0xE0u16, 0xE2, 0x4C], [0xE2, 0x46, 0x0B]] {
+        let (mut set, mouse, kb, abs, _ops) = make_full_set("ro-keepalive");
+        let status = StatusTracker::new(InputBackendMode::UhidFull);
+        let t0 = Instant::now();
+
+        assert_eq!(
+            set.inject_at(&Event::Key { usage: k1, down: true }, true, t0, &status),
+            RouteOutcome::Handled
+        );
+        assert_eq!(
+            set.inject_at(&Event::Key { usage: k2, down: true }, true, t0, &status),
+            RouteOutcome::Handled
+        );
+        assert_eq!(
+            set.inject_at(&Event::Key { usage: k3, down: true }, true, t0, &status),
+            RouteOutcome::Refused
+        );
+
+        // Healthy worker ticks every 500ms keep the set alive past 2s in release_only.
+        for step in 1..=6 {
+            assert!(set.maintain(t0 + Duration::from_millis(500 * step), true, &status));
+            assert!(set.is_alive());
+        }
+        // New presses remain refused throughout release_only.
+        assert_eq!(
+            set.inject_at(
+                &Event::Key { usage: 0x04, down: true },
+                true,
+                t0 + Duration::from_secs(3),
+                &status
+            ),
+            RouteOutcome::Refused
+        );
+
+        // Once keepalive stops (false), the lease expires 2s after the last renewal (t0 + 3s).
+        assert!(set.maintain(t0 + Duration::from_secs(4), false, &status));
+        assert!(!set.maintain(t0 + Duration::from_secs(3) + LEASE_TIMEOUT, false, &status));
+        assert!(!set.is_alive());
+        assert!(mouse.mock.is_destroyed() && kb.mock.is_destroyed() && abs.mock.is_destroyed());
+        assert_eq!(status.snapshot().reason.as_deref(), Some("lease-expired"));
+    }
+}
+
+#[test]
+fn uhid_open_close_lifecycle_gates_device_set_is_opened() {
+    let (mut set, mouse, kb, abs, _ops) = make_full_set("open-close");
+    assert!(set.is_opened());
+    assert_eq!(set.mouse_uniq(), Some(mouse.mock.uniq()));
+
+    // Reset all channels to unopened and simulate kernel UHID_OPEN arriving one by one.
+    mouse.mock.set_opened(false);
+    kb.mock.set_opened(false);
+    abs.mock.set_opened(false);
+    assert!(!set.is_opened());
+
+    assert!(mouse.mock.simulate_kernel_event(&UHID_OPEN.to_ne_bytes()).is_none());
+    assert!(!set.is_opened());
+    assert!(kb.mock.simulate_kernel_event(&UHID_OPEN.to_ne_bytes()).is_none());
+    assert!(!set.is_opened());
+    assert!(abs.mock.simulate_kernel_event(&UHID_OPEN.to_ne_bytes()).is_none());
+    assert!(set.is_opened());
+
+    // Reference-counted opens on mouse stay open across a single close.
+    assert!(mouse.mock.simulate_kernel_event(&UHID_OPEN.to_ne_bytes()).is_none());
+    assert!(mouse.mock.simulate_kernel_event(&UHID_CLOSE.to_ne_bytes()).is_none());
+    assert!(set.is_opened());
+    assert!(mouse.mock.simulate_kernel_event(&UHID_CLOSE.to_ne_bytes()).is_none());
+    assert!(!set.is_opened());
+
+    // Re-open mouse, then UHID_STOP on keyboard clears opened state.
+    assert!(mouse.mock.simulate_kernel_event(&UHID_OPEN.to_ne_bytes()).is_none());
+    assert!(set.is_opened());
+    assert!(kb.mock.simulate_kernel_event(&UHID_STOP.to_ne_bytes()).is_none());
+    assert!(!set.is_opened());
+
+    // Re-open keyboard, then teardown marks device set not opened.
+    assert!(kb.mock.simulate_kernel_event(&UHID_OPEN.to_ne_bytes()).is_none());
+    assert!(set.is_opened());
+    set.release_all_and_destroy();
+    assert!(!set.is_opened());
+}
+
+#[test]
+fn normalized_to_abs15_zero_misses_at_4k_both_conventions() {
+    for dim in [3840u64, 2160] {
+        for p in 0..dim {
+            let f = p as f32 / dim as f32;
+            let code = normalized_to_abs15(f).unwrap();
+            assert_eq!(
+                (u64::from(code) * dim) / 32768,
+                p,
+                "4K libinput (/ 32768) miss at dim={dim}, p={p}, code={code}"
+            );
+            assert_eq!(
+                (u64::from(code) * dim) / 32767,
+                p,
+                "4K / 32767 miss at dim={dim}, p={p}, code={code}"
+            );
         }
     }
 }

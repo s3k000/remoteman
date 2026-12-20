@@ -14,6 +14,7 @@ const MIN_REL_AXIS: f64 = -32767.0;
 
 const MOD_CTRL_MASK: u8 = 0x11; // Left Ctrl (bit 0) | Right Ctrl (bit 4)
 const MOD_ALT_MASK: u8 = 0x44; // Left Alt (bit 2) | Right Alt (bit 6)
+const USAGE_PRINT_SCREEN: usize = 0x46;
 const USAGE_DELETE_FORWARD: usize = 0x4C;
 const USAGE_KEYPAD_DELETE: usize = 0x63;
 
@@ -68,14 +69,14 @@ fn encode_abs_report(buttons: u8, x: u16, y: u16) -> [u8; ABS_POINTER_REPORT_LEN
 }
 
 /// Convert a normalized `[0.0, 1.0]` display fraction into a 15-bit HID absolute coordinate
-/// in `0..=32767`, matching the cell-center rounding used by the Windows HID backend.
+/// in `0..=32767`, matching libinput's `/ 32768` axis scaling with zero pixel misses at 4K.
 pub fn normalized_to_abs15(fraction: f32) -> Result<u16, Error> {
     if !fraction.is_finite() {
         return Err(Error::NonFiniteInput);
     }
-    let clamped = f64::from(fraction.clamp(0.0, 1.0));
-    let rounded = (clamped * f64::from(ABS_POINTER_MAX)).round();
-    Ok((rounded as u16).min(ABS_POINTER_MAX))
+    let clamped = f64::from(fraction).clamp(0.0, 1.0);
+    let code = (clamped * 32768.0).ceil();
+    Ok((code as u16).min(ABS_POINTER_MAX))
 }
 
 /// Relative mouse state with sub-pixel movement and high-resolution scroll accumulators.
@@ -221,7 +222,7 @@ pub enum KeyUpdate {
     Unchanged,
 }
 
-/// NKRO keyboard and Consumer Control state with `Ctrl+Alt+Del` protection.
+/// NKRO keyboard and Consumer Control state with `Ctrl+Alt+Del` and Magic SysRq protection.
 #[derive(Debug, Clone, Default)]
 pub struct KeyboardState {
     mods: u8,
@@ -292,6 +293,25 @@ impl KeyboardState {
             && (del_forward_set || kp_del_set)
         {
             return Err(Error::CtrlAltDelRefused);
+        }
+
+        // Block Linux Magic SysRq (`Alt` + PrintScreen/SysRq `0x46` + any other non-modifier key)
+        // regardless of press order, while allowing `Alt+0x46` alone for active-window screenshots.
+        let prtsc_idx = USAGE_PRINT_SCREEN >> 3;
+        let prtsc_mask = 1u8 << (USAGE_PRINT_SCREEN & 7);
+        let prtsc_set = (next_bitmap[prtsc_idx] & prtsc_mask) != 0;
+        if down && (next_mods & MOD_ALT_MASK) != 0 && prtsc_set {
+            let other_non_modifier_held = next_bitmap.iter().enumerate().any(|(idx, &byte)| {
+                let masked = if idx == prtsc_idx {
+                    byte & !prtsc_mask
+                } else {
+                    byte
+                };
+                masked != 0
+            });
+            if other_non_modifier_held {
+                return Err(Error::SysRqRefused);
+            }
         }
 
         self.mods = next_mods;
@@ -712,7 +732,7 @@ mod tests {
         let moved = abs.move_to(0.25, 0.75).unwrap();
         assert_eq!(
             decode_abs(moved),
-            (ABS_POINTER_REPORT_ID, 0x00, 8192, 24575)
+            (ABS_POINTER_REPORT_ID, 0x00, 8192, 24576)
         );
 
         // Atomic button_at carries both new coordinates and button bit in one report.
@@ -748,5 +768,131 @@ mod tests {
             (ABS_POINTER_REPORT_ID, 0x00, ABS_POINTER_MAX, 0)
         );
         assert_eq!(abs.release_all(), None);
+    }
+
+    #[test]
+    fn keyboard_allows_alt_prtsc_and_refuses_magic_sysrq_in_every_order() {
+        let alts = [0xE2u16, 0xE6u16]; // Left Alt, Right Alt
+        let prtsc = 0x46u16;
+
+        // Alt + PrintScreen alone (both press orders and with extra modifiers like Shift/Ctrl)
+        // must succeed so desktop active-window screenshots work normally.
+        for &alt in &alts {
+            for [first, second] in [[alt, prtsc], [prtsc, alt]] {
+                let mut kb = KeyboardState::new();
+                assert!(matches!(
+                    kb.apply_key(first, true),
+                    Ok(KeyUpdate::Keyboard(_))
+                ));
+                assert!(matches!(
+                    kb.apply_key(second, true),
+                    Ok(KeyUpdate::Keyboard(_))
+                ));
+                assert_eq!(kb.held_key_count(), 2);
+
+                // Additional modifiers alongside Alt+PrtSc are allowed.
+                assert!(matches!(
+                    kb.apply_key(0xE1, true),
+                    Ok(KeyUpdate::Keyboard(_))
+                ));
+                assert!(matches!(
+                    kb.apply_key(0xE1, false),
+                    Ok(KeyUpdate::Keyboard(_))
+                ));
+
+                assert!(matches!(
+                    kb.apply_key(second, false),
+                    Ok(KeyUpdate::Keyboard(_))
+                ));
+                assert!(matches!(
+                    kb.apply_key(first, false),
+                    Ok(KeyUpdate::Keyboard(_))
+                ));
+                assert!(!kb.any_held());
+            }
+        }
+
+        // Alt + PrintScreen + any non-modifier key (e.g., H, B, R, E, I, S, U, O) must be
+        // refused in every press order without mutating keyboard state.
+        let sysrq_cmds: [u16; 8] = [0x0B, 0x05, 0x15, 0x08, 0x0C, 0x16, 0x18, 0x12];
+        for &alt in &alts {
+            for &cmd in &sysrq_cmds {
+                let orders = [
+                    [alt, prtsc, cmd],
+                    [prtsc, alt, cmd],
+                    [alt, cmd, prtsc],
+                    [cmd, alt, prtsc],
+                    [prtsc, cmd, alt],
+                    [cmd, prtsc, alt],
+                ];
+                for [first, second, third] in orders {
+                    let mut kb = KeyboardState::new();
+                    assert!(matches!(
+                        kb.apply_key(first, true),
+                        Ok(KeyUpdate::Keyboard(_))
+                    ));
+                    assert!(matches!(
+                        kb.apply_key(second, true),
+                        Ok(KeyUpdate::Keyboard(_))
+                    ));
+                    assert_eq!(kb.held_key_count(), 2);
+
+                    assert_eq!(
+                        kb.apply_key(third, true),
+                        Err(Error::SysRqRefused),
+                        "expected SysRqRefused for order [{first:#x}, {second:#x}, {third:#x}]"
+                    );
+                    assert_eq!(kb.held_key_count(), 2);
+
+                    // Releasing the refused third key is a no-op.
+                    assert_eq!(kb.apply_key(third, false).unwrap(), KeyUpdate::Unchanged);
+                    assert_eq!(kb.held_key_count(), 2);
+
+                    assert!(matches!(
+                        kb.apply_key(second, false),
+                        Ok(KeyUpdate::Keyboard(_))
+                    ));
+                    assert!(matches!(
+                        kb.apply_key(first, false),
+                        Ok(KeyUpdate::Keyboard(_))
+                    ));
+                    assert!(!kb.any_held());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn normalized_to_abs15_hits_every_pixel_at_4k_1440p_and_1080p() {
+        assert_eq!(normalized_to_abs15(0.0).unwrap(), 0);
+        assert_eq!(normalized_to_abs15(0.25).unwrap(), 8192);
+        assert_eq!(normalized_to_abs15(0.5).unwrap(), 16384);
+        assert_eq!(normalized_to_abs15(0.75).unwrap(), 24576);
+        assert_eq!(normalized_to_abs15(1.0).unwrap(), 32767);
+
+        for dim in [3840u64, 2160, 2560, 1440, 1920, 1080] {
+            for p in 0..dim {
+                let frac = p as f32 / dim as f32;
+                let code = normalized_to_abs15(frac).unwrap();
+                assert_eq!(
+                    (u64::from(code) * dim) / 32768,
+                    p,
+                    "libinput (/ 32768) miss at dim={dim}, p={p}, code={code}"
+                );
+                assert_eq!(
+                    (u64::from(code) * dim) / 32767,
+                    p,
+                    "/ 32767 miss at dim={dim}, p={p}, code={code}"
+                );
+
+                let endpoint_frac = p as f32 / (dim - 1) as f32;
+                let endpoint_code = normalized_to_abs15(endpoint_frac).unwrap();
+                assert_eq!(
+                    (u64::from(endpoint_code) * (dim - 1)) / 32767,
+                    p,
+                    "endpoint (/ 32767) miss at dim={dim}, p={p}, code={endpoint_code}"
+                );
+            }
+        }
     }
 }

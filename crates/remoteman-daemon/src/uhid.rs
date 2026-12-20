@@ -1,23 +1,48 @@
 //! Privilege-separated `/dev/uhid` file descriptor brokerage policy and opener.
 //!
-//! Only `remotemand` opens `/dev/uhid`, and only after verifying that the requesting agent is the
-//! active session owner's desktop agent (never a greeter, idle/waiting agent, foreign user, or
-//! view-only client). Each requested [`DeviceRole`] gets a fresh independent `/dev/uhid` open file
-//! description (never `dup`'d), delivered over the main Unix socket via `SCM_RIGHTS` and
-//! immediately closed in the daemon.
+//! `/dev/uhid` remains `0600 root:root` so unauthorized local users, greeter accounts, and
+//! background services cannot open it directly. Only `remotemand` opens `/dev/uhid`, and only
+//! after verifying that the requesting agent is an explicitly authorized (`--user` owner, daemon
+//! `euid`, or `--users`-listed) active, unlocked `seat0` graphical session agent whose connected
+//! client holds `"input"` permission (never a greeter, idle/waiting agent, foreign user, or
+//! view-only client).
+//!
+//! Trust model: once authorized, the session agent receives raw `/dev/uhid` file descriptors
+//! (equivalent in privilege to per-owner `uaccess` on `/dev/uhid`). Lock, greeter, and input
+//! permission gates are enforced daemon-side at grant time, while mid-session revocation
+//! (`ToAgent::RevokeInput`) and lock-screen teardown are cooperative with the trusted user agent.
+//! Each requested [`DeviceRole`] gets a fresh independent `/dev/uhid` open file description
+//! (never `dup`'d), delivered over the main Unix socket via `SCM_RIGHTS` and immediately closed
+//! in the daemon.
 
+use std::collections::VecDeque;
 use std::os::fd::OwnedFd;
+use std::time::{Duration, Instant};
 
 use remoteman_core::relay::MAX_UHID_FDS;
 use remoteman_uhid::DeviceRole;
 
 use crate::users::may_serve;
 
-/// Maximum number of UHID FD grants allowed during a single client session.
+/// Rolling time window over which `/dev/uhid` FD grants are counted.
+pub const GRANT_WINDOW: Duration = Duration::from_secs(600);
+
+/// Maximum number of `/dev/uhid` FD grants allowed within any rolling [`GRANT_WINDOW`].
 ///
-/// Supports the initial grant plus multiple lock/unlock or suspend/resume cycles while bounding
-/// descriptor churn from a misbehaving agent.
-pub const MAX_GRANTS_PER_SESSION: u8 = 16;
+/// Supports long-lived remote sessions across repeated lock/unlock or suspend/resume cycles while
+/// bounding descriptor churn from a misbehaving agent.
+pub const MAX_GRANTS_PER_WINDOW: usize = 16;
+
+/// Prune grant timestamps that have aged out of [`GRANT_WINDOW`] relative to `now`.
+pub fn prune_grant_times(times: &mut VecDeque<Instant>, now: Instant) {
+    while let Some(&oldest) = times.front() {
+        if now.saturating_duration_since(oldest) >= GRANT_WINDOW {
+            times.pop_front();
+        } else {
+            break;
+        }
+    }
+}
 
 /// Denial reason returned when `logind` does not confirm an active, unlocked local graphical
 /// user session on `seat0` for the requesting agent's UID.
@@ -48,8 +73,8 @@ pub struct GrantCheck {
     pub input_permitted: bool,
     /// Requested `DeviceRole` bitmask.
     pub roles: u8,
-    /// Number of UHID grants already issued during the current client session.
-    pub grants_used: u8,
+    /// Number of UHID grants already issued within the active [`GRANT_WINDOW`].
+    pub grants_in_window: usize,
 }
 
 /// Whether `agent_uid` is explicitly authorized for `/dev/uhid` brokerage.
@@ -97,44 +122,65 @@ pub fn is_active_unlocked_seat0_session(uid: u32, session: &LogindSessionInfo) -
         && !session.locked_hint
 }
 
+#[cfg(target_os = "linux")]
+static SYSTEM_BUS: std::sync::OnceLock<tokio::sync::Mutex<Option<(u64, zbus::Connection)>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+async fn cached_system_bus() -> zbus::Result<(u64, zbus::Connection, bool)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+    let slot = SYSTEM_BUS.get_or_init(|| tokio::sync::Mutex::new(None));
+    let mut guard = slot.lock().await;
+    if let Some((epoch, conn)) = guard.as_ref() {
+        return Ok((*epoch, conn.clone(), true));
+    }
+    let conn = zbus::Connection::system().await?;
+    let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
+    *guard = Some((epoch, conn.clone()));
+    Ok((epoch, conn, false))
+}
+
+#[cfg(target_os = "linux")]
+async fn invalidate_system_bus(failed_epoch: u64) {
+    if let Some(slot) = SYSTEM_BUS.get() {
+        let mut guard = slot.lock().await;
+        if guard.as_ref().is_some_and(|(epoch, _)| *epoch == failed_epoch) {
+            *guard = None;
+        }
+    }
+}
+
 /// Verify daemon-side via `org.freedesktop.login1` that `uid` currently owns an active,
 /// unlocked, non-remote graphical user session (`wayland` or `x11`) on `seat0`.
+///
+/// Reuses a cached system D-Bus connection across grant requests and reconnects once on D-Bus
+/// transport/call errors.
 #[cfg(target_os = "linux")]
 pub async fn verify_active_unlocked_seat0_session(uid: u32) -> Result<(), &'static str> {
-    use std::time::Duration;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use zbus::zvariant::OwnedObjectPath;
-    use zbus::{Connection, Proxy};
+    use zbus::Proxy;
 
     const LOGIND: &str = "org.freedesktop.login1";
     const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 
-    let query = async {
-        let system = match Connection::system().await {
-            Ok(conn) => conn,
-            Err(err) => {
-                tracing::warn!(uid, "failed to connect to system D-Bus for logind seat0 check: {err}");
-                return Err(ERR_NO_ACTIVE_UNLOCKED_SEAT0);
-            }
-        };
-        let manager = match Proxy::new(&system, LOGIND, "/org/freedesktop/login1", "org.freedesktop.login1.Manager").await {
-            Ok(proxy) => proxy,
-            Err(err) => {
-                tracing::warn!(uid, "failed to create logind Manager proxy: {err}");
-                return Err(ERR_NO_ACTIVE_UNLOCKED_SEAT0);
-            }
-        };
-        let list: Vec<(String, u32, String, String, OwnedObjectPath)> = match manager.call("ListSessions", &()).await {
-            Ok(sessions) => sessions,
-            Err(err) => {
-                tracing::warn!(uid, "logind ListSessions failed: {err}");
-                return Err(ERR_NO_ACTIVE_UNLOCKED_SEAT0);
-            }
-        };
+    async fn query_once(system: &zbus::Connection, uid: u32) -> Result<bool, zbus::Error> {
+        let manager = Proxy::new(
+            system,
+            LOGIND,
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+        )
+        .await?;
+        let list: Vec<(String, u32, String, String, OwnedObjectPath)> =
+            manager.call("ListSessions", &()).await?;
         for (_id, session_uid, _user, seat, path) in list {
             if session_uid != uid || seat != "seat0" {
                 continue;
             }
-            let Ok(session) = Proxy::new(&system, LOGIND, path, "org.freedesktop.login1.Session").await else {
+            let Ok(session) = Proxy::new(system, LOGIND, path, "org.freedesktop.login1.Session").await else {
                 continue;
             };
             let info = LogindSessionInfo {
@@ -148,7 +194,35 @@ pub async fn verify_active_unlocked_seat0_session(uid: u32) -> Result<(), &'stat
                 locked_hint: session.get_property("LockedHint").await.unwrap_or(true),
             };
             if is_active_unlocked_seat0_session(uid, &info) {
-                return Ok(());
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    let used_epoch = AtomicU64::new(0);
+    let query = async {
+        for attempt in 0..2 {
+            let (epoch, system, was_cached) = match cached_system_bus().await {
+                Ok(conn) => conn,
+                Err(err) => {
+                    tracing::warn!(uid, "failed to connect to system D-Bus for logind seat0 check: {err}");
+                    return Err(ERR_NO_ACTIVE_UNLOCKED_SEAT0);
+                }
+            };
+            used_epoch.store(epoch, Ordering::Relaxed);
+            match query_once(&system, uid).await {
+                Ok(true) => return Ok(()),
+                Ok(false) => return Err(ERR_NO_ACTIVE_UNLOCKED_SEAT0),
+                Err(err) => {
+                    invalidate_system_bus(epoch).await;
+                    if attempt == 0 && was_cached {
+                        tracing::debug!(uid, "cached system D-Bus connection failed ({err}); reconnecting");
+                        continue;
+                    }
+                    tracing::warn!(uid, "logind seat0 verification failed: {err}");
+                    return Err(ERR_NO_ACTIVE_UNLOCKED_SEAT0);
+                }
             }
         }
         Err(ERR_NO_ACTIVE_UNLOCKED_SEAT0)
@@ -157,6 +231,10 @@ pub async fn verify_active_unlocked_seat0_session(uid: u32) -> Result<(), &'stat
     match tokio::time::timeout(QUERY_TIMEOUT, query).await {
         Ok(res) => res,
         Err(_) => {
+            let epoch = used_epoch.load(Ordering::Relaxed);
+            if epoch != 0 {
+                invalidate_system_bus(epoch).await;
+            }
             tracing::warn!(uid, "timed out waiting for logind seat0 session verification");
             Err(ERR_NO_ACTIVE_UNLOCKED_SEAT0)
         }
@@ -201,7 +279,7 @@ pub fn check_policy(check: &GrantCheck) -> Result<usize, &'static str> {
     if !DeviceRole::valid_mask(check.roles) {
         return Err("invalid uhid role mask");
     }
-    if check.grants_used >= MAX_GRANTS_PER_SESSION {
+    if check.grants_in_window >= MAX_GRANTS_PER_WINDOW {
         return Err("session uhid grant limit reached");
     }
     if !check.active_unlocked_seat0_session {
@@ -294,7 +372,7 @@ mod tests {
             active_unlocked_seat0_session: true,
             input_permitted: true,
             roles: ROLES_HYBRID,
-            grants_used: 0,
+            grants_in_window: 0,
         }
     }
 
@@ -319,8 +397,8 @@ mod tests {
         check.client_user = None;
         assert_eq!(check_policy(&check), Ok(3));
 
-        // Up to MAX_GRANTS_PER_SESSION - 1 used is still within budget.
-        check.grants_used = MAX_GRANTS_PER_SESSION - 1;
+        // Up to MAX_GRANTS_PER_WINDOW - 1 used is still within budget.
+        check.grants_in_window = MAX_GRANTS_PER_WINDOW - 1;
         assert_eq!(check_policy(&check), Ok(3));
     }
 
@@ -386,13 +464,42 @@ mod tests {
     }
 
     #[test]
-    fn policy_rejects_at_session_grant_budget_limit() {
+    fn policy_rejects_at_window_grant_budget_limit_and_recovers_as_entries_age_out() {
         let mut check = valid_check();
-        check.grants_used = MAX_GRANTS_PER_SESSION;
+        check.grants_in_window = MAX_GRANTS_PER_WINDOW;
         assert!(check_policy(&check).unwrap_err().contains("limit"));
 
-        check.grants_used = u8::MAX;
+        check.grants_in_window = usize::MAX;
         assert!(check_policy(&check).unwrap_err().contains("limit"));
+
+        // Verify rolling-window pruning: entries younger than GRANT_WINDOW stay counted,
+        // while entries at or older than GRANT_WINDOW age out and restore budget.
+        let t0 = Instant::now();
+        let half = GRANT_WINDOW / 2;
+        let mut times = VecDeque::new();
+        for _ in 0..(MAX_GRANTS_PER_WINDOW / 2) {
+            times.push_back(t0);
+        }
+        for _ in 0..(MAX_GRANTS_PER_WINDOW - MAX_GRANTS_PER_WINDOW / 2) {
+            times.push_back(t0 + half);
+        }
+        assert_eq!(times.len(), MAX_GRANTS_PER_WINDOW);
+
+        // 1 second before GRANT_WINDOW: all entries still active -> rejected.
+        prune_grant_times(&mut times, t0 + GRANT_WINDOW - Duration::from_secs(1));
+        assert_eq!(times.len(), MAX_GRANTS_PER_WINDOW);
+        check.grants_in_window = times.len();
+        assert!(check_policy(&check).unwrap_err().contains("limit"));
+
+        // Exactly at GRANT_WINDOW: first half ages out -> allowed again.
+        prune_grant_times(&mut times, t0 + GRANT_WINDOW);
+        assert_eq!(times.len(), MAX_GRANTS_PER_WINDOW - MAX_GRANTS_PER_WINDOW / 2);
+        check.grants_in_window = times.len();
+        assert_eq!(check_policy(&check), Ok(2));
+
+        // At GRANT_WINDOW + half: all entries aged out.
+        prune_grant_times(&mut times, t0 + GRANT_WINDOW + half);
+        assert!(times.is_empty());
     }
 
     #[test]

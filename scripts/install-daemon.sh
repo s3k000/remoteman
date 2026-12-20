@@ -99,7 +99,7 @@ place() {
 unplace() {
     rm -f "$DEST$WANTS/remoteman-agent.service" "$DEST$AGENT" "$UNIT" "$DEST$DESKTOP_FILE" "$UHID_CONF"
     rmdir "$DEST$WANTS" 2>/dev/null || true
-    for w in $PLASMA_WANTS; do
+    for w in $PLASMA_WANTS $GREETD_WANTS; do
         rm -f "$DEST$w/remoteman-agent.service"
         rmdir "$DEST$w" 2>/dev/null || true
     done

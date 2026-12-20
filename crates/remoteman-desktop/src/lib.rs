@@ -112,6 +112,16 @@ impl VirtualDisplay {
         }
     }
 
+    /// Request KWin's flat (unaccelerated) pointer acceleration profile for a UHID relative
+    /// mouse device identified by its sysfs `uniq` string. Returns `None` on backends without
+    /// per-device KWin D-Bus acceleration configuration.
+    pub fn set_uhid_mouse_flat_accel(&self, uniq: &str) -> Option<Pin<Box<dyn Future<Output = Result<bool>> + Send + 'static>>> {
+        match self {
+            Self::Kde(d) => Some(Box::pin(d.set_input_device_flat_accel(uniq.to_owned()))),
+            Self::Wlroots(_) | Self::Gnome(_) => None,
+        }
+    }
+
     /// Get the monitor ready for a stream of this size, scale and refresh rate, before the
     /// stream is connected. Mutter takes all three from the stream; KDE needs them set.
     pub async fn prepare(&self, width: u32, height: u32, scale: f32, refresh: u32) -> Result<()> {

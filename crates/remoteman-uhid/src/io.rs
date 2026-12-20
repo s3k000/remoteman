@@ -4,7 +4,7 @@
 use std::fmt;
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex};
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
@@ -43,6 +43,7 @@ const INLINE_INPUT_REPORT_MAX: usize = 64;
 struct ControlState {
     role: DeviceRole,
     started: AtomicBool,
+    open_count: AtomicU32,
     alive: AtomicBool,
     destroyed: AtomicBool,
     res_mult_flags: AtomicU8,
@@ -57,6 +58,7 @@ impl ControlState {
         Self {
             role,
             started: AtomicBool::new(false),
+            open_count: AtomicU32::new(0),
             alive: AtomicBool::new(true),
             destroyed: AtomicBool::new(false),
             res_mult_flags: AtomicU8::new(0),
@@ -131,15 +133,40 @@ fn handle_kernel_event(state: &ControlState, raw: &[u8]) -> Option<Vec<u8>> {
         }
         DecodedEvent::Stop => {
             state.mark_started(false);
+            state.open_count.store(0, Ordering::Release);
             tracing::debug!(role = ?state.role, "uhid device stopped");
             None
         }
         DecodedEvent::Open => {
-            tracing::debug!(role = ?state.role, "uhid device opened");
+            let prev = state.open_count.fetch_add(1, Ordering::AcqRel);
+            tracing::debug!(
+                role = ?state.role,
+                open_count = prev.saturating_add(1),
+                "uhid device opened"
+            );
             None
         }
         DecodedEvent::Close => {
-            tracing::debug!(role = ?state.role, "uhid device closed");
+            let mut cur = state.open_count.load(Ordering::Acquire);
+            while cur > 0 {
+                match state.open_count.compare_exchange_weak(
+                    cur,
+                    cur - 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        cur -= 1;
+                        break;
+                    }
+                    Err(next) => cur = next,
+                }
+            }
+            tracing::debug!(
+                role = ?state.role,
+                open_count = cur,
+                "uhid device closed"
+            );
             None
         }
         DecodedEvent::Output { rtype, data } => {
@@ -293,14 +320,11 @@ fn signal_eventfd(wake_fd: RawFd) {
     }
 }
 
+// Linux `drivers/hid/uhid.c` `uhid_char_write()` serializes every `write(2)`
+// atomically under `mutex_lock_interruptible(&uhid->devlock)`, so concurrent
+// `UHID_INPUT2` and control-reply writes need no userspace mutex.
 #[cfg(target_os = "linux")]
-fn write_event_once(
-    raw_fd: RawFd,
-    write_lock: &Mutex<()>,
-    data: &[u8],
-    context: &'static str,
-) -> Result<(), Error> {
-    let _guard = write_lock.lock().unwrap_or_else(|e| e.into_inner());
+fn write_event_once(raw_fd: RawFd, data: &[u8], context: &'static str) -> Result<(), Error> {
     loop {
         // SAFETY: `raw_fd` is kept open by `Arc<OwnedFd>` and `data` is a readable byte slice.
         let n = unsafe { libc::write(raw_fd, data.as_ptr().cast(), data.len()) };
@@ -326,12 +350,10 @@ fn write_event_once(
 #[cfg(target_os = "linux")]
 fn write_event_with_retry(
     raw_fd: RawFd,
-    write_lock: &Mutex<()>,
     data: &[u8],
     timeout: Duration,
     context: &'static str,
 ) -> Result<(), Error> {
-    let _guard = write_lock.lock().unwrap_or_else(|e| e.into_inner());
     let deadline = Instant::now() + timeout;
     loop {
         // SAFETY: `raw_fd` is kept open by `Arc<OwnedFd>` and `data` is a readable byte slice.
@@ -366,12 +388,7 @@ fn write_event_with_retry(
 }
 
 #[cfg(target_os = "linux")]
-fn control_loop(
-    fd: Arc<OwnedFd>,
-    wake_fd: Arc<OwnedFd>,
-    write_lock: Arc<Mutex<()>>,
-    state: Arc<ControlState>,
-) {
+fn control_loop(fd: Arc<OwnedFd>, wake_fd: Arc<OwnedFd>, state: Arc<ControlState>) {
     let mut buf = vec![0u8; UHID_EVENT_SIZE];
 
     while !state.destroyed.load(Ordering::Acquire) {
@@ -450,7 +467,6 @@ fn control_loop(
                 if let Some(reply) = handle_kernel_event(&state, &buf[..n as usize])
                     && let Err(err) = write_event_with_retry(
                         fd.as_raw_fd(),
-                        &write_lock,
                         &reply,
                         CONTROL_WRITE_RETRY_TIMEOUT,
                         "write UHID control reply",
@@ -494,7 +510,6 @@ fn control_loop(
 pub struct LinuxUhidChannel {
     fd: Arc<OwnedFd>,
     wake_fd: Arc<OwnedFd>,
-    write_lock: Arc<Mutex<()>>,
     state: Arc<ControlState>,
     uniq: String,
     ctl_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -516,7 +531,6 @@ impl LinuxUhidChannel {
         // SAFETY: `wake_raw` is a newly created valid descriptor.
         let wake_fd = Arc::new(unsafe { OwnedFd::from_raw_fd(wake_raw) });
         let fd = Arc::new(fd);
-        let write_lock = Arc::new(Mutex::new(()));
         let state = Arc::new(ControlState::new(spec.role));
 
         let role_tag = match spec.role {
@@ -526,14 +540,13 @@ impl LinuxUhidChannel {
         };
         let ctl_fd = Arc::clone(&fd);
         let ctl_wake = Arc::clone(&wake_fd);
-        let ctl_lock = Arc::clone(&write_lock);
         let ctl_state = Arc::clone(&state);
 
         // Spawn the reader thread BEFORE writing `UHID_CREATE2` so any probe-time
         // `UHID_GET_REPORT`/`UHID_SET_REPORT` from `hid-core` is answered immediately.
         let handle = std::thread::Builder::new()
             .name(format!("uhid-ctl-{role_tag}"))
-            .spawn(move || control_loop(ctl_fd, ctl_wake, ctl_lock, ctl_state))
+            .spawn(move || control_loop(ctl_fd, ctl_wake, ctl_state))
             .map_err(|e| Error::Io {
                 code: e.raw_os_error().unwrap_or(libc::EAGAIN),
                 context: "spawn uhid control thread",
@@ -541,7 +554,6 @@ impl LinuxUhidChannel {
 
         if let Err(err) = write_event_with_retry(
             fd.as_raw_fd(),
-            &write_lock,
             &create_pkt,
             CONTROL_WRITE_RETRY_TIMEOUT,
             "write UHID_CREATE2",
@@ -558,7 +570,6 @@ impl LinuxUhidChannel {
         let channel = Self {
             fd,
             wake_fd,
-            write_lock,
             state,
             uniq: spec.uniq.clone(),
             ctl_thread: Mutex::new(Some(handle)),
@@ -621,10 +632,10 @@ impl LinuxUhidChannel {
         }
         self.state.alive.store(false, Ordering::Release);
         self.state.started.store(false, Ordering::Release);
+        self.state.open_count.store(0, Ordering::Release);
         let pkt = encode_destroy();
         let res = write_event_with_retry(
             self.fd.as_raw_fd(),
-            &self.write_lock,
             &pkt,
             CONTROL_WRITE_RETRY_TIMEOUT,
             "write UHID_DESTROY",
@@ -646,24 +657,14 @@ impl UhidChannel for LinuxUhidChannel {
         if report.len() <= INLINE_INPUT_REPORT_MAX {
             let mut stack_buf = [0u8; 6 + INLINE_INPUT_REPORT_MAX];
             let n = encode_input2(report, &mut stack_buf)?;
-            write_event_once(
-                self.fd.as_raw_fd(),
-                &self.write_lock,
-                &stack_buf[..n],
-                "write UHID_INPUT2",
-            )
+            write_event_once(self.fd.as_raw_fd(), &stack_buf[..n], "write UHID_INPUT2")
         } else {
             if report.len() > UHID_DATA_MAX {
                 return Err(Error::ReportTooLarge(report.len()));
             }
             let mut heap_buf = vec![0u8; 6 + report.len()];
             let n = encode_input2(report, &mut heap_buf)?;
-            write_event_once(
-                self.fd.as_raw_fd(),
-                &self.write_lock,
-                &heap_buf[..n],
-                "write UHID_INPUT2",
-            )
+            write_event_once(self.fd.as_raw_fd(), &heap_buf[..n], "write UHID_INPUT2")
         }
     }
 
@@ -687,6 +688,10 @@ impl UhidChannel for LinuxUhidChannel {
 
     fn is_started(&self) -> bool {
         self.state.started.load(Ordering::Acquire)
+    }
+
+    fn is_opened(&self) -> bool {
+        self.state.open_count.load(Ordering::Acquire) > 0
     }
 
     fn is_alive(&self) -> bool {
@@ -721,6 +726,7 @@ impl fmt::Debug for LinuxUhidChannel {
             .field("role", &self.state.role)
             .field("uniq", &self.uniq)
             .field("started", &self.is_started())
+            .field("opened", &self.is_opened())
             .field("alive", &self.is_alive())
             .finish()
     }
@@ -739,9 +745,11 @@ pub struct MockUhidChannel {
 
 impl MockUhidChannel {
     pub fn new(spec: &DeviceSpec) -> Self {
+        let state = ControlState::new(spec.role);
+        state.open_count.store(1, Ordering::Release);
         Self {
             spec: spec.clone(),
-            state: ControlState::new(spec.role),
+            state,
             reports: Mutex::new(Vec::new()),
             fail_next: Mutex::new(None),
         }
@@ -799,6 +807,12 @@ impl MockUhidChannel {
         self.state.mark_started(started);
     }
 
+    pub fn set_opened(&self, opened: bool) {
+        self.state
+            .open_count
+            .store(u32::from(opened), Ordering::Release);
+    }
+
     pub fn set_fail_next(&self, err: Option<Error>) {
         *self.fail_next.lock().unwrap_or_else(|e| e.into_inner()) = err;
     }
@@ -853,6 +867,7 @@ impl UhidChannel for MockUhidChannel {
         }
         self.state.alive.store(false, Ordering::Release);
         self.state.started.store(false, Ordering::Release);
+        self.state.open_count.store(0, Ordering::Release);
         Ok(())
     }
 
@@ -874,6 +889,10 @@ impl UhidChannel for MockUhidChannel {
         self.state.started.load(Ordering::Acquire)
     }
 
+    fn is_opened(&self) -> bool {
+        self.state.open_count.load(Ordering::Acquire) > 0
+    }
+
     fn is_alive(&self) -> bool {
         self.state.alive.load(Ordering::Acquire)
     }
@@ -889,6 +908,7 @@ impl fmt::Debug for MockUhidChannel {
             .field("role", &self.spec.role)
             .field("uniq", &self.spec.uniq)
             .field("started", &self.is_started())
+            .field("opened", &self.is_opened())
             .field("alive", &self.is_alive())
             .field("destroyed", &self.is_destroyed())
             .finish()
@@ -900,8 +920,9 @@ mod tests {
     use super::*;
     use crate::types::{DEVICE_VERSION, VENDOR_ID};
     use crate::uapi::{
-        UHID_DEV_NUMBERED_FEATURE_REPORTS, UHID_EVENT_SIZE, UHID_GET_REPORT, UHID_GET_REPORT_REPLY,
-        UHID_OUTPUT, UHID_SET_REPORT, UHID_SET_REPORT_REPLY, UHID_START, UHID_STOP,
+        UHID_CLOSE, UHID_DEV_NUMBERED_FEATURE_REPORTS, UHID_EVENT_SIZE, UHID_GET_REPORT,
+        UHID_GET_REPORT_REPLY, UHID_OPEN, UHID_OUTPUT, UHID_SET_REPORT, UHID_SET_REPORT_REPLY,
+        UHID_START, UHID_STOP,
     };
 
     static DUMMY_DESC: [u8; 4] = [0x05, 0x01, 0x09, 0x02];
@@ -1106,6 +1127,45 @@ mod tests {
 
         assert!(ch.simulate_kernel_event(&UHID_STOP.to_ne_bytes()).is_none());
         assert!(!ch.is_started());
+    }
+
+    #[test]
+    fn open_close_and_stop_events_track_open_count() {
+        let ch = MockUhidChannel::new(&spec_for(DeviceRole::Mouse));
+        // Mock channels start opened by default for unit tests.
+        assert!(ch.is_opened());
+
+        ch.set_opened(false);
+        assert!(!ch.is_opened());
+
+        // Closing at count 0 saturates cleanly without underflow.
+        assert!(ch.simulate_kernel_event(&UHID_CLOSE.to_ne_bytes()).is_none());
+        assert!(!ch.is_opened());
+
+        // Nested opens require matching closes before reporting closed.
+        assert!(ch.simulate_kernel_event(&UHID_OPEN.to_ne_bytes()).is_none());
+        assert!(ch.is_opened());
+        assert!(ch.simulate_kernel_event(&UHID_OPEN.to_ne_bytes()).is_none());
+        assert!(ch.is_opened());
+        assert!(ch.simulate_kernel_event(&UHID_CLOSE.to_ne_bytes()).is_none());
+        assert!(ch.is_opened());
+        assert!(ch.simulate_kernel_event(&UHID_CLOSE.to_ne_bytes()).is_none());
+        assert!(!ch.is_opened());
+        assert!(ch.simulate_kernel_event(&UHID_CLOSE.to_ne_bytes()).is_none());
+        assert!(!ch.is_opened());
+
+        // UHID_STOP resets open_count to 0 regardless of active opens.
+        assert!(ch.simulate_kernel_event(&UHID_OPEN.to_ne_bytes()).is_none());
+        assert!(ch.simulate_kernel_event(&UHID_OPEN.to_ne_bytes()).is_none());
+        assert!(ch.is_opened());
+        assert!(ch.simulate_kernel_event(&UHID_STOP.to_ne_bytes()).is_none());
+        assert!(!ch.is_opened());
+
+        // set_opened(true) and destroy() toggle opened state.
+        ch.set_opened(true);
+        assert!(ch.is_opened());
+        assert!(ch.destroy().is_ok());
+        assert!(!ch.is_opened());
     }
 
     #[test]

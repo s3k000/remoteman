@@ -167,6 +167,7 @@ pub enum Error {
     ReportTooLarge(usize),
     UnsupportedUsage(u16),
     CtrlAltDelRefused,
+    SysRqRefused,
     NonFiniteInput,
     OutOfRange,
     DeviceClosed,
@@ -183,6 +184,7 @@ impl fmt::Display for Error {
             Self::ReportTooLarge(n) => write!(f, "HID report too large: {n} bytes"),
             Self::UnsupportedUsage(u) => write!(f, "unsupported HID keyboard usage: 0x{u:04x}"),
             Self::CtrlAltDelRefused => write!(f, "Ctrl+Alt+Del refused over UHID"),
+            Self::SysRqRefused => write!(f, "Alt+SysRq combo refused over UHID"),
             Self::NonFiniteInput => write!(f, "non-finite input coordinate or delta"),
             Self::OutOfRange => write!(f, "input value out of valid range"),
             Self::DeviceClosed => write!(f, "UHID device is closed"),
@@ -221,6 +223,10 @@ pub trait UhidChannel: Send + Sync {
 
     /// True once the kernel has emitted `UHID_START`.
     fn is_started(&self) -> bool;
+
+    /// True while at least one consumer holds the virtual HID device open
+    /// (`UHID_OPEN` count exceeds `UHID_CLOSE` count).
+    fn is_opened(&self) -> bool;
 
     /// False after `destroy()` or if the control reader hit EOF/error.
     fn is_alive(&self) -> bool;

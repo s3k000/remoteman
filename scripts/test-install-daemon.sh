@@ -40,6 +40,8 @@ unit="$tmp/dest/etc/systemd/system/remotemand.service"
 [ -f "$unit" ] || { echo "FAIL: remotemand.service was not installed"; exit 1; }
 grep -qx 'DevicePolicy=closed' "$unit" || { echo "FAIL: remotemand.service missing DevicePolicy=closed"; exit 1; }
 grep -qx 'DeviceAllow=/dev/uhid rw' "$unit" || { echo "FAIL: remotemand.service missing DeviceAllow=/dev/uhid rw"; exit 1; }
+grep -qx 'CapabilityBoundingSet=~CAP_MKNOD CAP_SYS_RAWIO' "$unit" || { echo "FAIL: remotemand.service missing CapabilityBoundingSet=~CAP_MKNOD CAP_SYS_RAWIO"; exit 1; }
+grep -qx 'SystemCallFilter=~@raw-io' "$unit" || { echo "FAIL: remotemand.service missing SystemCallFilter=~@raw-io"; exit 1; }
 ! grep -Eq '^[[:space:]]*PrivateDevices[[:space:]]*=' "$unit" || { echo "FAIL: remotemand.service must not set PrivateDevices"; exit 1; }
 for directive in \
     'NoNewPrivileges=yes' \
@@ -110,8 +112,12 @@ RM_PAYLOAD="$tmp/payload" RM_UNITS="$root/packaging/systemd" RM_DESTDIR="$tmp/de
 [ ! -e "$tmp/dest/usr/local/lib/remoteman/version" ] || { echo "FAIL: an install without a version kept the one before it"; exit 1; }
 [ ! -e "$copy" ] || { echo "FAIL: an install without an AppImage kept the one before it"; exit 1; }
 
-# remove cleans up the unit, programs, and modules-load.d/remoteman-uhid.conf.
+# remove cleans up the unit, programs, greetd/plasma wants symlinks, and modules-load.d/remoteman-uhid.conf.
+greetd_want="$tmp/dest/etc/systemd/user/graphical-session.target.wants/remoteman-agent.service"
+mkdir -p "$(dirname "$greetd_want")"
+ln -sf /etc/systemd/user/remoteman-agent.service "$greetd_want"
 RM_DESTDIR="$tmp/dest" sh "$root/scripts/install-daemon.sh" remove >/dev/null
+[ ! -e "$greetd_want" ] && [ ! -L "$greetd_want" ] || { echo "FAIL: remove left greetd graphical-session.target.wants symlink behind"; exit 1; }
 [ ! -e "$uhid_conf" ] || { echo "FAIL: remove left modules-load.d/remoteman-uhid.conf behind"; exit 1; }
 [ ! -e "$unit" ] || { echo "FAIL: remove left remotemand.service behind"; exit 1; }
 [ ! -e "$tmp/dest/usr/local/lib/remoteman" ] || { echo "FAIL: remove left /usr/local/lib/remoteman behind"; exit 1; }

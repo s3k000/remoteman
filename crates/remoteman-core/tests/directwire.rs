@@ -19,7 +19,7 @@ const WAIT: Duration = Duration::from_secs(3);
 const MODE: Mode = Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 8 };
 const CONFIG: InputConfig = InputConfig {
     input_mode: InputMode::Clicks, absolute_motion: true, button_at: true, pointer_curve: true, click_feedback: true,
-    fast_media: false,
+    fast_media: false, uhid_ipc: false,
 };
 const MOVE: Event = Event::PointerTo { x: 0.25, y: 0.5 };
 const UP: Event = Event::Key { usage: 4, down: false };

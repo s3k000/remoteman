@@ -465,6 +465,101 @@ impl VirtualDisplay {
         }
     }
 
+    /// Request KWin's flat (unaccelerated) pointer acceleration profile for a UHID relative
+    /// mouse device matched by its sysfs `device/uniq` attribute via
+    /// `org.kde.KWin.InputDevice.pointerAccelerationProfileFlat`.
+    /// Returns `Ok(true)` only when KWin confirms the property reads back as `true`, or
+    /// `Ok(false)` gracefully if the device is not enumerated or KWin does not support flat
+    /// acceleration on it.
+    pub fn set_input_device_flat_accel(&self, uniq: String) -> impl Future<Output = Result<bool>> + Send + 'static {
+        let conn = self.conn.clone();
+        async move {
+            let uniq = uniq.trim().to_owned();
+            if uniq.is_empty() {
+                tracing::debug!("empty UHID uniq; skipping KWin flat pointer acceleration profile");
+                return Ok(false);
+            }
+            const MAX_RETRIES: usize = 10;
+            const RETRY_DELAY: Duration = Duration::from_millis(50);
+            let mut last_sysname: Option<String> = None;
+            let mut last_err: Option<zbus::Error> = None;
+            for attempt in 0..=MAX_RETRIES {
+                let sysname = match last_sysname.clone() {
+                    Some(s) => Some(s),
+                    None => find_input_sysname_by_uniq_in(Path::new("/sys/class/input"), &uniq),
+                };
+                if let Some(sysname) = sysname {
+                    last_sysname = Some(sysname.clone());
+                    let path = format!("/org/kde/KWin/InputDevice/{sysname}");
+                    match conn
+                        .call_method(
+                            Some("org.kde.KWin"),
+                            path.as_str(),
+                            Some("org.freedesktop.DBus.Properties"),
+                            "Set",
+                            &("org.kde.KWin.InputDevice", "pointerAccelerationProfileFlat", Value::from(true)),
+                        )
+                        .await
+                    {
+                        Ok(_) => {
+                            match conn
+                                .call_method(
+                                    Some("org.kde.KWin"),
+                                    path.as_str(),
+                                    Some("org.freedesktop.DBus.Properties"),
+                                    "Get",
+                                    &("org.kde.KWin.InputDevice", "pointerAccelerationProfileFlat"),
+                                )
+                                .await
+                            {
+                                Ok(reply) => match reply.body().deserialize::<OwnedValue>().ok().and_then(|v| dbus_bool_variant(&v)) {
+                                    Some(true) => {
+                                        tracing::debug!(%sysname, %uniq, "enabled flat pointer acceleration profile on KWin UHID mouse");
+                                        return Ok(true);
+                                    }
+                                    Some(false) => {
+                                        tracing::warn!(%sysname, %uniq, "KWin kept pointerAccelerationProfileFlat=false for UHID mouse");
+                                        return Ok(false);
+                                    }
+                                    None => {
+                                        tracing::warn!(%sysname, %uniq, "KWin returned unexpected pointerAccelerationProfileFlat value");
+                                        return Ok(false);
+                                    }
+                                },
+                                Err(e) => {
+                                    tracing::warn!(%sysname, %uniq, error = %e, "could not read back KWin pointerAccelerationProfileFlat for UHID mouse");
+                                    return Ok(false);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let unknown_object = matches!(
+                                &e,
+                                zbus::Error::MethodError(name, _, _) if name.as_str() == "org.freedesktop.DBus.Error.UnknownObject"
+                            );
+                            if unknown_object && attempt < MAX_RETRIES {
+                                last_err = Some(e);
+                                tokio::time::sleep(RETRY_DELAY).await;
+                                continue;
+                            }
+                            tracing::warn!(%sysname, %uniq, error = %e, "KWin did not accept pointerAccelerationProfileFlat for UHID mouse");
+                            return Ok(false);
+                        }
+                    }
+                }
+                if attempt < MAX_RETRIES {
+                    tokio::time::sleep(RETRY_DELAY).await;
+                }
+            }
+            if let Some(sysname) = last_sysname {
+                tracing::warn!(%sysname, %uniq, error = ?last_err, "KWin did not expose UHID mouse on D-Bus in time");
+            } else {
+                tracing::warn!(%uniq, "UHID mouse not found under /sys/class/input");
+            }
+            Ok(false)
+        }
+    }
+
     /// Put one input event into KWin synchronously over EIS (or drop ignored events) with zero
     /// Tokio overhead. Returns `None` for `Event::Text` or when EIS cannot handle that event
     /// and the caller must fall back to async portal D-Bus in [`Self::inject`].
@@ -668,6 +763,10 @@ impl VirtualDisplay {
 
 fn kde_backend_name(has_eis: bool) -> &'static str {
     if has_eis { "eis" } else { "kde-portal" }
+}
+
+fn dbus_bool_variant(value: &OwnedValue) -> Option<bool> {
+    bool::try_from(value).ok()
 }
 
 /// Whether `output_name` is the only enabled output in `outputs` and sits at `(0, 0)`.
@@ -980,6 +1079,14 @@ mod tests {
         // Missing target or empty list: false.
         assert!(!is_single_output_at_origin(&only_at_origin, "DP-99"));
         assert!(!is_single_output_at_origin(&[], virt));
+    }
+
+    #[test]
+    fn dbus_bool_variant_extracts_only_booleans() {
+        assert_eq!(dbus_bool_variant(&OwnedValue::from(true)), Some(true));
+        assert_eq!(dbus_bool_variant(&OwnedValue::from(false)), Some(false));
+        assert_eq!(dbus_bool_variant(&OwnedValue::from(1u32)), None);
+        assert_eq!(dbus_bool_variant(&OwnedValue::try_from(Value::from("true")).unwrap()), None);
     }
 
     #[test]

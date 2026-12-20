@@ -20,11 +20,14 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-# remotemand opens /dev/uhid exclusively and hands FDs via SCM_RIGHTS to the active user
-# session agent so /dev/uhid stays 0600 root:root while GPU, storage, and audio devices stay
-# hidden from the daemon.
+# /dev/uhid stays 0600 root:root so unauthorized local users and services cannot open it;
+# remotemand grants FDs via SCM_RIGHTS only to authorized active, unlocked seat0
+# owner/--users session agents, while GPU, storage, and audio devices stay hidden from the
+# daemon.
 DevicePolicy=closed
 DeviceAllow=/dev/uhid rw
+CapabilityBoundingSet=~CAP_MKNOD CAP_SYS_RAWIO
+SystemCallFilter=~@raw-io
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes

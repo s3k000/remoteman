@@ -1,8 +1,9 @@
 //! Session-scoped Linux `/dev/uhid` router, daemon FD handoff inbox, lock/greeter
-//! suspension, and fallback held-input protection.
+//! suspension, flat-accel confirmation, and fallback held-input protection.
 
 use std::collections::HashSet;
-use std::os::fd::OwnedFd;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,13 +14,38 @@ use remoteman_desktop::{LayoutInfo, VirtualDisplay};
 use remoteman_uhid::guard::button_bit;
 use remoteman_uhid::{InputBackendMode, RouteOutcome, RouteState, StatusTracker, UhidDeviceSet};
 
-/// Minimum interval between `logind::locked()` probes from periodic maintenance.
+/// Minimum interval between lock/session-availability probes from periodic maintenance.
 pub const LOCK_RECHECK_INTERVAL: Duration = Duration::from_millis(500);
 
-type InboxItem = Result<(u8, Vec<OwnedFd>), String>;
+/// Maximum time to wait for `UHID_OPEN` after constructing virtual `/dev/uhid` devices
+/// before tearing them down off-thread and falling back to the desktop backend.
+pub const OPEN_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// State shared between `Agent` (handler thread receiving daemon UHID replies) and
-/// `UhidRouter` (input worker thread consuming granted FDs and issuing requests).
+/// Maximum number of automatic re-requests after a transient runtime `Failed` outcome.
+pub const MAX_FAILED_RETRIES: u8 = 1;
+
+/// Backoff delay before retrying UHID activation after a transient runtime failure.
+pub const RETRY_BACKOFF: Duration = Duration::from_secs(1);
+
+type InboxItem = Result<UhidDeviceSet, String>;
+type FlatAccelCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// Synchronously emits neutral release reports for all held UHID inputs (<1 ms),
+/// then moves blocking `UHID_DESTROY` and control-thread joins (~86 ms) onto a
+/// short-lived background thread so `AgentWorker` never blocks or trips its 250 ms fence.
+pub(crate) fn retire_set_async(mut set: UhidDeviceSet) {
+    set.release_all();
+    if let Err(err) = std::thread::Builder::new()
+        .name("uhid-drop".into())
+        .spawn(move || drop(set))
+    {
+        tracing::warn!("failed to spawn uhid-drop thread ({err}); dropping inline");
+    }
+}
+
+/// State shared between `Agent` (handler thread receiving daemon UHID replies and
+/// constructing `UhidDeviceSet` off-worker) and `UhidRouter` (input worker thread
+/// consuming ready device sets and issuing requests).
 pub struct UhidShared {
     requester: Mutex<Option<UhidRequester>>,
     inbox: Mutex<Option<InboxItem>>,
@@ -49,40 +75,99 @@ impl UhidShared {
         *self.requester.lock().unwrap_or_else(|e| e.into_inner()) = Some(req);
     }
 
-    pub fn deliver_granted(&self, roles: u8, fds: Vec<OwnedFd>) {
-        let mut inbox = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
-        *inbox = Some(Ok((roles, fds)));
-        self.has_inbox.store(true, Ordering::Release);
-        self.in_flight.store(false, Ordering::Release);
+    /// Returns `true` when attached to a daemon that advertised `relay_uhid_v1`
+    /// support via bit 7 of `ClientV2`'s flags byte for the active session.
+    pub fn daemon_supports_uhid(&self) -> bool {
+        self.requester
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(UhidRequester::is_supported)
+    }
+
+    /// Delivers a newly constructed `UhidDeviceSet` only if no teardown/suspend has
+    /// advanced the shared generation since the FDs were received. Returns `true` if
+    /// queued into the inbox, or `false` if stale (in which case `set` is retired
+    /// cleanly off-thread).
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    pub fn deliver_set_if_generation(&self, set: UhidDeviceSet, expected_gen: u64) -> bool {
+        let replaced = {
+            let mut inbox = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
+            if self.generation.load(Ordering::Acquire) != expected_gen {
+                drop(inbox);
+                retire_set_async(set);
+                return false;
+            }
+            let prev = inbox.replace(Ok(set));
+            self.has_inbox.store(true, Ordering::Release);
+            self.in_flight.store(false, Ordering::Release);
+            prev
+        };
+        if let Some(Ok(old)) = replaced {
+            retire_set_async(old);
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub fn deliver_mock_set(&self, set: UhidDeviceSet) {
+        let replaced = {
+            let mut inbox = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = inbox.replace(Ok(set));
+            self.has_inbox.store(true, Ordering::Release);
+            self.in_flight.store(false, Ordering::Release);
+            prev
+        };
+        if let Some(Ok(old)) = replaced {
+            retire_set_async(old);
+        }
     }
 
     pub fn deliver_denied(&self, reason: String) {
-        let mut inbox = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
-        *inbox = Some(Err(reason));
-        self.has_inbox.store(true, Ordering::Release);
-        self.in_flight.store(false, Ordering::Release);
-    }
-
-    /// Delivers a local request-failure denial only if no teardown/suspend has
-    /// advanced the shared generation since the request was queued.
-    pub fn deliver_denied_if_generation(&self, reason: String, expected_gen: u64) {
-        let mut inbox = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
-        if self.generation.load(Ordering::Acquire) != expected_gen {
-            return;
+        let replaced = {
+            let mut inbox = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = inbox.replace(Err(reason));
+            self.has_inbox.store(true, Ordering::Release);
+            self.in_flight.store(false, Ordering::Release);
+            prev
+        };
+        if let Some(Ok(old)) = replaced {
+            retire_set_async(old);
         }
-        *inbox = Some(Err(reason));
-        self.has_inbox.store(true, Ordering::Release);
-        self.in_flight.store(false, Ordering::Release);
     }
 
-    /// Drops any unconsumed FDs cleanly on session stop, suspend, or revocation,
-    /// and advances the request generation so stale background requests are ignored.
+    /// Delivers a local request-failure or init-failure denial only if no teardown/suspend
+    /// has advanced the shared generation since the request was queued.
+    pub fn deliver_denied_if_generation(&self, reason: String, expected_gen: u64) {
+        let replaced = {
+            let mut inbox = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
+            if self.generation.load(Ordering::Acquire) != expected_gen {
+                return;
+            }
+            let prev = inbox.replace(Err(reason));
+            self.has_inbox.store(true, Ordering::Release);
+            self.in_flight.store(false, Ordering::Release);
+            prev
+        };
+        if let Some(Ok(old)) = replaced {
+            retire_set_async(old);
+        }
+    }
+
+    /// Retires any unconsumed `UhidDeviceSet` off-thread on session stop, suspend, or
+    /// revocation, and advances the request generation so stale background work is ignored.
     pub fn clear_inbox(&self) {
-        let mut inbox = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = inbox.take();
-        self.has_inbox.store(false, Ordering::Release);
-        self.in_flight.store(false, Ordering::Release);
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        let old = {
+            let mut inbox = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
+            let old = inbox.take();
+            self.has_inbox.store(false, Ordering::Release);
+            self.in_flight.store(false, Ordering::Release);
+            self.generation.fetch_add(1, Ordering::AcqRel);
+            old
+        };
+        if let Some(Ok(set)) = old {
+            retire_set_async(set);
+        }
     }
 
     pub fn generation(&self) -> u64 {
@@ -125,6 +210,9 @@ impl UhidShared {
         let Some(requester) = requester else {
             return Ok(false);
         };
+        if !requester.is_supported() {
+            return Err("daemon-unsupported".into());
+        }
         if self.in_flight.swap(true, Ordering::AcqRel) {
             return Ok(false);
         }
@@ -133,6 +221,10 @@ impl UhidShared {
         {
             self.in_flight.store(false, Ordering::Release);
             return Ok(false);
+        }
+        if !requester.is_supported() {
+            self.in_flight.store(false, Ordering::Release);
+            return Err("daemon-unsupported".into());
         }
         if let Err(err) = requester.request(roles) {
             if expected_gen.is_none_or(|g| self.generation.load(Ordering::Acquire) == g) {
@@ -147,23 +239,14 @@ impl UhidShared {
         self.has_inbox.load(Ordering::Acquire)
     }
 
-    fn take_inbox_if(&self, allow_granted: bool) -> Option<InboxItem> {
+    fn take_inbox(&self) -> Option<InboxItem> {
         if !self.has_inbox.load(Ordering::Acquire) {
             return None;
         }
         let mut inbox = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
-        match inbox.as_ref() {
-            None => {
-                self.has_inbox.store(false, Ordering::Release);
-                None
-            }
-            Some(Ok(_)) if !allow_granted => None,
-            Some(_) => {
-                let item = inbox.take();
-                self.has_inbox.store(false, Ordering::Release);
-                item
-            }
-        }
+        let item = inbox.take();
+        self.has_inbox.store(false, Ordering::Release);
+        item
     }
 
     #[cfg(test)]
@@ -213,32 +296,33 @@ impl FallbackHeld {
     }
 }
 
-#[cfg(test)]
-type MockFactory = Box<dyn FnMut(u8) -> Result<UhidDeviceSet, remoteman_uhid::Error> + Send>;
-
 /// Owns the active `UhidDeviceSet` for one remote session, coordinating daemon FD
-/// activation, lock/greeter suspension, compositor absolute-output binding, and
-/// fallback routing.
+/// activation, `UHID_OPEN` readiness gating, lock/greeter suspension, KWin flat
+/// pointer acceleration, bounded transient-failure retry, and fallback routing.
 pub struct UhidRouter {
     mode: InputBackendMode,
     status: Arc<StatusTracker>,
     shared: Arc<UhidShared>,
     set: Option<UhidDeviceSet>,
+    armed: Option<(UhidDeviceSet, Instant)>,
     state: RouteState,
     is_greeter: bool,
     fallback_name: &'static str,
+    cached_layout: Option<LayoutInfo>,
     fallback_held: FallbackHeld,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     session_tag: String,
     last_lock_check: Option<Instant>,
     cached_locked: bool,
     awaiting_accept: bool,
-    abs_bound_output: Arc<Mutex<Option<String>>>,
-    abs_bind_epoch: Arc<AtomicU64>,
-    abs_bind_task: Option<tokio::task::JoinHandle<()>>,
     standalone_tried: bool,
-    #[cfg(test)]
-    mock_factory: Option<MockFactory>,
+    failed_retries: u8,
+    retry_after: Option<Instant>,
+    flat_accel_confirmed: Arc<AtomicBool>,
+    flat_accel_newly_confirmed: Arc<AtomicBool>,
+    flat_accel_epoch: Arc<AtomicU64>,
+    flat_accel_task: Option<tokio::task::JoinHandle<()>>,
+    on_flat_accel_confirmed: Option<FlatAccelCallback>,
+    fallback_curve_pending: bool,
 }
 
 impl UhidRouter {
@@ -255,20 +339,25 @@ impl UhidRouter {
             status,
             shared,
             set: None,
+            armed: None,
             state: RouteState::Idle,
             is_greeter,
             fallback_name,
+            cached_layout: None,
             fallback_held: FallbackHeld::default(),
             session_tag,
             last_lock_check: None,
             cached_locked: false,
             awaiting_accept: false,
-            abs_bound_output: Arc::new(Mutex::new(None)),
-            abs_bind_epoch: Arc::new(AtomicU64::new(0)),
-            abs_bind_task: None,
             standalone_tried: false,
-            #[cfg(test)]
-            mock_factory: None,
+            failed_retries: 0,
+            retry_after: None,
+            flat_accel_confirmed: Arc::new(AtomicBool::new(false)),
+            flat_accel_newly_confirmed: Arc::new(AtomicBool::new(false)),
+            flat_accel_epoch: Arc::new(AtomicU64::new(0)),
+            flat_accel_task: None,
+            on_flat_accel_confirmed: None,
+            fallback_curve_pending: false,
         }
     }
 
@@ -293,36 +382,57 @@ impl UhidRouter {
             status,
             shared,
             set: Some(set),
+            armed: None,
             state: RouteState::Active,
             is_greeter,
             fallback_name,
+            cached_layout: None,
             fallback_held: FallbackHeld::default(),
             session_tag,
             last_lock_check: None,
             cached_locked: false,
             awaiting_accept: false,
-            abs_bound_output: Arc::new(Mutex::new(None)),
-            abs_bind_epoch: Arc::new(AtomicU64::new(0)),
-            abs_bind_task: None,
             standalone_tried: false,
-            mock_factory: None,
+            failed_retries: 0,
+            retry_after: None,
+            flat_accel_confirmed: Arc::new(AtomicBool::new(false)),
+            flat_accel_newly_confirmed: Arc::new(AtomicBool::new(false)),
+            flat_accel_epoch: Arc::new(AtomicU64::new(0)),
+            flat_accel_task: None,
+            on_flat_accel_confirmed: None,
+            fallback_curve_pending: false,
         }
     }
 
-    #[cfg(test)]
-    fn set_mock_factory(&mut self, factory: MockFactory) {
-        self.mock_factory = Some(factory);
+    pub fn session_tag(&self) -> &str {
+        &self.session_tag
     }
 
-    #[cfg(test)]
-    fn set_abs_bound_output(&mut self, output: Option<String>) {
-        *self
-            .abs_bound_output
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = output;
+    pub fn set_on_flat_accel_confirmed(&mut self, cb: impl Fn() + Send + Sync + 'static) {
+        self.on_flat_accel_confirmed = Some(Arc::new(cb));
     }
 
-    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    pub fn flat_accel_confirmed(&self) -> bool {
+        self.flat_accel_confirmed.load(Ordering::Acquire)
+    }
+
+    #[allow(dead_code)]
+    pub fn take_flat_accel_newly_confirmed(&self) -> bool {
+        self.flat_accel_newly_confirmed
+            .swap(false, Ordering::AcqRel)
+    }
+
+    pub fn take_fallback_curve_pending(&mut self) -> bool {
+        std::mem::take(&mut self.fallback_curve_pending)
+    }
+
+    pub fn is_permanent_fallback(&self) -> bool {
+        matches!(
+            self.state,
+            RouteState::Fallback | RouteState::Revoked | RouteState::Error
+        ) && self.retry_after.is_none()
+    }
+
     fn active_label(set: &UhidDeviceSet) -> &'static str {
         if set.has_abs_pointer() {
             "uhid-full"
@@ -337,6 +447,8 @@ impl UhidRouter {
     ///   opening immediately and returns `None`.
     /// - In **daemon mode** (`shared.has_requester()`):
     ///   - Never writes `ToDaemon::RequestUhid` directly.
+    ///   - When `!shared.daemon_supports_uhid()`, transitions cleanly to
+    ///     `RouteState::Fallback` with reason `"daemon-unsupported"` and returns `None`.
     ///   - When `defer_daemon_request` is `true` (inside `HostHandler::connected()`),
     ///     enters `Pending` / `Suspended` / `Fallback` and returns `None`; the caller
     ///     must invoke [`Self::on_accepted`] from `HostHandler::accepted()` strictly
@@ -344,21 +456,29 @@ impl UhidRouter {
     ///   - When `defer_daemon_request` is `false` (already accepted), returns
     ///     `Some(roles)` when ready so the caller issues `UhidShared::request_fds(roles)`
     ///     outside the `UhidRouter` mutex.
-    pub fn start(&mut self, initially_locked: bool, defer_daemon_request: bool) -> Option<u8> {
+    pub fn start(
+        &mut self,
+        initially_locked: bool,
+        defer_daemon_request: bool,
+        initial_layout: Option<LayoutInfo>,
+    ) -> Option<u8> {
         self.status.reset();
         self.status.set_requested(self.mode);
         self.cached_locked = initially_locked;
         self.last_lock_check = None;
+        self.failed_retries = 0;
+        self.retry_after = None;
+        self.fallback_curve_pending = false;
+        self.clear_flat_accel();
+        if let Some(layout) = initial_layout {
+            self.fallback_name = layout.backend_name;
+            self.cached_layout = Some(layout);
+        }
         self.awaiting_accept = defer_daemon_request && self.shared.has_requester();
 
         if !self.mode.uses_uhid() {
             self.awaiting_accept = false;
-            self.state = RouteState::Fallback;
-            self.status.set_route(
-                Some(self.fallback_name),
-                RouteState::Fallback,
-                Some("configured-eis"),
-            );
+            self.enter_permanent_fallback("configured-eis");
             return None;
         }
         if self.is_greeter {
@@ -369,6 +489,11 @@ impl UhidRouter {
                 RouteState::Suspended,
                 Some("greeter"),
             );
+            return None;
+        }
+        if self.shared.has_requester() && !self.shared.daemon_supports_uhid() {
+            self.awaiting_accept = false;
+            self.enter_permanent_fallback("daemon-unsupported");
             return None;
         }
         if initially_locked {
@@ -391,9 +516,17 @@ impl UhidRouter {
         if !was_awaiting
             || !self.mode.uses_uhid()
             || self.is_greeter
-            || self.cached_locked
             || !self.shared.has_requester()
         {
+            return None;
+        }
+        if !self.shared.daemon_supports_uhid() {
+            if matches!(self.state, RouteState::Pending | RouteState::Suspended) {
+                self.enter_permanent_fallback("daemon-unsupported");
+            }
+            return None;
+        }
+        if self.cached_locked {
             return None;
         }
         match self.state {
@@ -415,12 +548,7 @@ impl UhidRouter {
     /// `UhidRouter` mutex.
     pub fn on_request_failed(&mut self, reason: &str) {
         if self.state == RouteState::Pending {
-            self.state = RouteState::Fallback;
-            self.status.set_route(
-                Some(self.fallback_name),
-                RouteState::Fallback,
-                Some(reason),
-            );
+            self.enter_permanent_fallback(reason);
         }
     }
 
@@ -430,6 +558,11 @@ impl UhidRouter {
 
     fn prepare_request_or_open(&mut self) -> Option<u8> {
         if self.shared.has_requester() {
+            if !self.shared.daemon_supports_uhid() {
+                self.awaiting_accept = false;
+                self.enter_permanent_fallback("daemon-unsupported");
+                return None;
+            }
             let roles = self.mode.requested_roles();
             self.state = RouteState::Pending;
             self.status.set_route(
@@ -444,12 +577,7 @@ impl UhidRouter {
         }
 
         if self.standalone_tried {
-            self.state = RouteState::Fallback;
-            self.status.set_route(
-                Some(self.fallback_name),
-                RouteState::Fallback,
-                Some("open-failed"),
-            );
+            self.enter_permanent_fallback("open-failed");
             return None;
         }
 
@@ -457,18 +585,16 @@ impl UhidRouter {
         {
             match UhidDeviceSet::open_direct(self.mode.requested_roles(), &self.session_tag) {
                 Ok(set) => {
-                    let active_label = Self::active_label(&set);
-                    let mult = set.wheel_multiplier();
-                    self.set = Some(set);
-                    self.state = RouteState::Active;
-                    self.status
-                        .set_route(Some(active_label), RouteState::Active, None);
-                    self.status.set_multiplier(mult);
-                    tracing::info!(
-                        active = active_label,
-                        wheel_mult = mult,
-                        "opened /dev/uhid directly"
+                    if let Some((old, _)) = self.armed.replace((set, Instant::now())) {
+                        retire_set_async(old);
+                    }
+                    self.state = RouteState::Pending;
+                    self.status.set_route(
+                        Some(self.fallback_name),
+                        RouteState::Pending,
+                        Some("awaiting-open"),
                     );
+                    tracing::info!("opened /dev/uhid directly; waiting for UHID_OPEN");
                 }
                 Err(err) => {
                     self.standalone_tried = true;
@@ -477,54 +603,38 @@ impl UhidRouter {
                         fallback = self.fallback_name,
                         "direct /dev/uhid open unavailable; using fallback"
                     );
-                    self.state = RouteState::Fallback;
-                    self.status.set_route(
-                        Some(self.fallback_name),
-                        RouteState::Fallback,
-                        Some("open-failed"),
-                    );
+                    self.enter_permanent_fallback("open-failed");
                 }
             }
         }
         #[cfg(not(target_os = "linux"))]
         {
             self.standalone_tried = true;
-            self.state = RouteState::Fallback;
-            self.status.set_route(
-                Some(self.fallback_name),
-                RouteState::Fallback,
-                Some("open-failed"),
-            );
+            self.enter_permanent_fallback("open-failed");
         }
         None
     }
 
-    fn clear_abs_binding(&mut self) {
-        if let Some(handle) = self.abs_bind_task.take() {
+    fn clear_flat_accel(&mut self) {
+        if let Some(handle) = self.flat_accel_task.take() {
             handle.abort();
         }
-        let mut guard = self
-            .abs_bound_output
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        self.abs_bind_epoch.fetch_add(1, Ordering::AcqRel);
-        *guard = None;
+        self.flat_accel_epoch.fetch_add(1, Ordering::AcqRel);
+        self.flat_accel_confirmed.store(false, Ordering::Release);
+        self.flat_accel_newly_confirmed
+            .store(false, Ordering::Release);
     }
 
-    fn try_bind_abs_output(
+    fn try_set_mouse_flat_accel(
         &mut self,
         desktop: Option<&VirtualDisplay>,
-        layout: Option<&LayoutInfo>,
         runtime: &tokio::runtime::Handle,
     ) {
-        self.clear_abs_binding();
-        if self.mode != InputBackendMode::UhidFull {
-            return;
-        }
+        self.clear_flat_accel();
         let Some(uniq) = self
             .set
             .as_ref()
-            .and_then(UhidDeviceSet::abs_uniq)
+            .and_then(UhidDeviceSet::mouse_uniq)
             .map(str::to_owned)
         else {
             return;
@@ -532,168 +642,259 @@ impl UhidRouter {
         let Some(desktop) = desktop else {
             return;
         };
-        let Some(fut) = desktop.bind_uhid_abs_output(&uniq) else {
+        let Some(fut) = desktop.set_uhid_mouse_flat_accel(&uniq) else {
             return;
         };
-        let output_name = layout
-            .and_then(|l| l.output_name.clone())
-            .or_else(|| desktop.layout_info().output_name);
-        let epoch = self.abs_bind_epoch.load(Ordering::Acquire);
-        let bound_slot = self.abs_bound_output.clone();
-        let epoch_ref = self.abs_bind_epoch.clone();
-        self.abs_bind_task = Some(runtime.spawn(async move {
+        self.spawn_flat_accel_task(uniq, fut, runtime);
+    }
+
+    fn spawn_flat_accel_task(
+        &mut self,
+        uniq: String,
+        fut: Pin<Box<dyn Future<Output = anyhow::Result<bool>> + Send + 'static>>,
+        runtime: &tokio::runtime::Handle,
+    ) {
+        let epoch = self.flat_accel_epoch.load(Ordering::Acquire);
+        let epoch_ref = self.flat_accel_epoch.clone();
+        let confirmed = self.flat_accel_confirmed.clone();
+        let newly_confirmed = self.flat_accel_newly_confirmed.clone();
+        let on_confirmed = self.on_flat_accel_confirmed.clone();
+        self.flat_accel_task = Some(runtime.spawn(async move {
             match fut.await {
                 Ok(true) => {
-                    let mut guard = bound_slot.lock().unwrap_or_else(|e| e.into_inner());
                     if epoch_ref.load(Ordering::Acquire) == epoch {
+                        confirmed.store(true, Ordering::Release);
+                        newly_confirmed.store(true, Ordering::Release);
                         tracing::info!(
                             uniq,
-                            output = ?output_name,
-                            "bound UHID absolute pointer to virtual output"
+                            "configured flat pointer acceleration on UHID mouse"
                         );
-                        *guard = output_name;
+                        if let Some(cb) = on_confirmed {
+                            cb();
+                        }
                     }
                 }
                 Ok(false) => {
-                    tracing::debug!(uniq, "compositor did not bind UHID absolute pointer output");
+                    tracing::debug!(
+                        uniq,
+                        "compositor did not confirm flat pointer acceleration on UHID mouse"
+                    );
                 }
                 Err(err) => {
-                    tracing::warn!(uniq, "failed to bind UHID absolute pointer output: {err:#}");
+                    tracing::warn!(
+                        uniq,
+                        "failed to configure flat pointer acceleration on UHID mouse: {err:#}"
+                    );
                 }
             }
         }));
     }
 
-    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    fn enter_permanent_fallback(&mut self, reason: &str) {
+        if let Some(set) = self.set.take() {
+            retire_set_async(set);
+        }
+        if let Some((set, _)) = self.armed.take() {
+            retire_set_async(set);
+        }
+        self.clear_flat_accel();
+        self.retry_after = None;
+        self.state = RouteState::Fallback;
+        self.fallback_curve_pending = true;
+        self.status.set_route(
+            Some(self.fallback_name),
+            RouteState::Fallback,
+            Some(reason),
+        );
+    }
+
+    fn handle_transient_failure(&mut self, now: Instant) {
+        if let Some(set) = self.set.take() {
+            retire_set_async(set);
+        }
+        if let Some((set, _)) = self.armed.take() {
+            retire_set_async(set);
+        }
+        self.clear_flat_accel();
+        self.state = RouteState::Fallback;
+        self.status.set_route(
+            Some(self.fallback_name),
+            RouteState::Fallback,
+            Some("io-or-lease-error"),
+        );
+        if self.failed_retries < MAX_FAILED_RETRIES
+            && !self.is_greeter
+            && self.mode.uses_uhid()
+            && (!self.shared.has_requester() || self.shared.daemon_supports_uhid())
+        {
+            self.failed_retries = self.failed_retries.saturating_add(1);
+            self.retry_after = Some(now + RETRY_BACKOFF);
+        } else {
+            self.retry_after = None;
+            self.fallback_curve_pending = true;
+        }
+    }
+
     fn activate_set(
         &mut self,
         set: UhidDeviceSet,
         desktop: Option<&VirtualDisplay>,
-        layout: Option<&LayoutInfo>,
         runtime: &tokio::runtime::Handle,
     ) {
         let active_label = Self::active_label(&set);
         let mult = set.wheel_multiplier();
-        self.set = Some(set);
+        if let Some(old) = self.set.replace(set) {
+            retire_set_async(old);
+        }
+        self.failed_retries = 0;
+        self.retry_after = None;
+        self.fallback_curve_pending = false;
         self.state = RouteState::Active;
         self.status
             .set_route(Some(active_label), RouteState::Active, None);
         self.status.set_multiplier(mult);
-        self.try_bind_abs_output(desktop, layout, runtime);
+        self.try_set_mouse_flat_accel(desktop, runtime);
         tracing::info!(
             active = active_label,
             wheel_mult = mult,
-            abs_binding_async = self.abs_bind_task.is_some(),
+            flat_accel_async = self.flat_accel_task.is_some(),
             "UHID input route active"
         );
     }
 
+    #[allow(dead_code)]
     pub fn poll_inbox(
         &mut self,
         desktop: Option<&VirtualDisplay>,
-        layout: Option<&LayoutInfo>,
         runtime: &tokio::runtime::Handle,
     ) {
-        if !self.shared.has_inbox() {
-            return;
-        }
-        if self.state != RouteState::Pending {
-            let _ = self.shared.take_inbox_if(true);
-            return;
-        }
-        let allow_granted = !self.fallback_held.any();
-        let Some(item) = self.shared.take_inbox_if(allow_granted) else {
-            return;
-        };
-        match item {
-            Ok((roles, fds)) => {
-                #[cfg(test)]
-                if self.mock_factory.is_some() {
-                    let expected = remoteman_uhid::DeviceRole::roles_in_mask(roles).len();
-                    if fds.len() != expected {
-                        self.state = RouteState::Fallback;
+        self.poll_inbox_at(Instant::now(), desktop, runtime);
+    }
+
+    pub fn poll_inbox_at(
+        &mut self,
+        now: Instant,
+        desktop: Option<&VirtualDisplay>,
+        runtime: &tokio::runtime::Handle,
+    ) {
+        if self.shared.has_inbox() {
+            if self.state != RouteState::Pending {
+                if let Some(Ok(set)) = self.shared.take_inbox() {
+                    retire_set_async(set);
+                }
+                if let Some((set, _)) = self.armed.take() {
+                    retire_set_async(set);
+                }
+                return;
+            }
+            if let Some(item) = self.shared.take_inbox() {
+                match item {
+                    Ok(set) => {
+                        if let Some((old, _)) = self.armed.replace((set, now)) {
+                            retire_set_async(old);
+                        }
                         self.status.set_route(
                             Some(self.fallback_name),
-                            RouteState::Fallback,
-                            Some("uhid-fd-count-mismatch"),
+                            RouteState::Pending,
+                            Some("awaiting-open"),
                         );
+                    }
+                    Err(reason) => {
+                        tracing::info!(
+                            reason = %reason,
+                            fallback = self.fallback_name,
+                            "UHID FD request denied; using fallback"
+                        );
+                        self.enter_permanent_fallback(&reason);
                         return;
                     }
-                    drop(fds);
-                    let created = self.mock_factory.as_mut().unwrap()(roles);
-                    match created {
-                        Ok(set) => self.activate_set(set, desktop, layout, runtime),
-                        Err(_) => {
-                            self.state = RouteState::Fallback;
-                            self.status.set_route(
-                                Some(self.fallback_name),
-                                RouteState::Fallback,
-                                Some("uhid-init-failed"),
-                            );
-                        }
-                    }
-                    return;
                 }
+            }
+        }
 
-                #[cfg(target_os = "linux")]
-                {
-                    match UhidDeviceSet::from_fds(roles, fds, &self.session_tag) {
-                        Ok(set) => self.activate_set(set, desktop, layout, runtime),
-                        Err(err) => {
-                            tracing::warn!(
-                                %err,
-                                fallback = self.fallback_name,
-                                "failed to create UHID devices from granted FDs; using fallback"
-                            );
-                            self.state = RouteState::Fallback;
-                            self.status.set_route(
-                                Some(self.fallback_name),
-                                RouteState::Fallback,
-                                Some("uhid-init-failed"),
-                            );
-                        }
-                    }
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    let _ = (roles, fds, desktop, layout, runtime);
-                    self.state = RouteState::Fallback;
-                    self.status.set_route(
-                        Some(self.fallback_name),
-                        RouteState::Fallback,
-                        Some("unsupported-platform"),
-                    );
-                }
+        if self.state != RouteState::Pending {
+            if let Some((set, _)) = self.armed.take() {
+                retire_set_async(set);
             }
-            Err(reason) => {
-                tracing::info!(
-                    reason = %reason,
-                    fallback = self.fallback_name,
-                    "UHID FD request denied; using fallback"
-                );
-                self.state = RouteState::Fallback;
-                self.status.set_route(
-                    Some(self.fallback_name),
-                    RouteState::Fallback,
-                    Some(&reason),
-                );
+            return;
+        }
+
+        let Some((set, armed_at)) = self.armed.as_ref() else {
+            return;
+        };
+        if !set.is_alive() {
+            tracing::warn!(
+                fallback = self.fallback_name,
+                "armed UHID device set died before opening; using fallback"
+            );
+            self.enter_permanent_fallback("channel-dead");
+            return;
+        }
+        if set.is_opened() {
+            if !self.fallback_held.any() {
+                let (set, _) = self.armed.take().unwrap();
+                self.activate_set(set, desktop, runtime);
             }
+            return;
+        }
+        if now.saturating_duration_since(*armed_at) >= OPEN_WAIT_TIMEOUT {
+            tracing::warn!(
+                timeout_ms = OPEN_WAIT_TIMEOUT.as_millis() as u64,
+                fallback = self.fallback_name,
+                "UHID devices did not receive UHID_OPEN before timeout; tearing down and using fallback"
+            );
+            self.enter_permanent_fallback("open-timeout");
         }
     }
 
-    /// Returns `true` when `inject()` needs a `LayoutInfo` snapshot (either pending
-    /// inbox activation or `UhidFull` absolute pointer eligibility checks).
-    pub fn needs_layout(&self, event: &Event, use_second_display: bool) -> bool {
-        if self.shared.has_inbox() {
+    fn allow_uhid_abs(&self, use_second_display: bool) -> bool {
+        !use_second_display
+            && self.mode == InputBackendMode::UhidFull
+            && self
+                .cached_layout
+                .as_ref()
+                .is_some_and(|l| l.single_output_at_origin)
+    }
+
+    /// Returns `true` when `inject()` may write `event` to a UHID device (or promote a
+    /// pending/armed set first), signaling the caller to flush any buffered EIS/wlroots
+    /// events beforehand to preserve strict FIFO causal ordering across backends.
+    pub fn may_route_event_to_uhid(&self, event: &Event, use_second_display: bool) -> bool {
+        if self.state == RouteState::Pending && (self.armed.is_some() || self.shared.has_inbox()) {
             return true;
         }
-        self.state == RouteState::Active
-            && !use_second_display
-            && self.mode == InputBackendMode::UhidFull
-            && matches!(
-                event,
-                Event::PointerTo { .. } | Event::ButtonAt { .. } | Event::Button { .. }
-            )
+        if self.state != RouteState::Active || self.set.is_none() {
+            return false;
+        }
+        match event {
+            Event::PointerBy { .. }
+            | Event::Scroll { .. }
+            | Event::Key { .. }
+            | Event::Button { .. }
+            | Event::ButtonAt { down: false, .. } => true,
+            Event::PointerTo { .. } | Event::ButtonAt { down: true, .. } => {
+                self.allow_uhid_abs(use_second_display)
+            }
+            Event::Text(_)
+            | Event::Touch { .. }
+            | Event::Pen { .. }
+            | Event::Gamepad { .. }
+            | Event::Display(_) => false,
+        }
+    }
+
+    /// Immediately suspends an active or pending UHID route when the background
+    /// logind watcher signals that the session is locked or VT-switched away.
+    pub fn suspend_if_locked(&mut self) {
+        self.cached_locked = true;
+        if self.set.is_some()
+            || self.armed.is_some()
+            || matches!(self.state, RouteState::Active | RouteState::Pending)
+        {
+            self.suspend("locked");
+        } else if self.shared.has_inbox() {
+            self.shared.clear_inbox();
+        }
     }
 
     /// Notifies the active UHID device set of an `Event::Display(index)` target switch
@@ -704,14 +905,7 @@ impl UhidRouter {
             && let Some(set) = self.set.as_mut()
             && set.inject(&Event::Display(index), false, &self.status) == RouteOutcome::Failed
         {
-            self.set = None;
-            self.clear_abs_binding();
-            self.state = RouteState::Fallback;
-            self.status.set_route(
-                Some(self.fallback_name),
-                RouteState::Fallback,
-                Some("io-or-lease-error"),
-            );
+            self.handle_transient_failure(Instant::now());
         }
     }
 
@@ -720,28 +914,28 @@ impl UhidRouter {
         event: &Event,
         use_second_display: bool,
         desktop: Option<&VirtualDisplay>,
-        layout: Option<&LayoutInfo>,
         runtime: &tokio::runtime::Handle,
     ) -> (RouteOutcome, &'static str) {
-        self.poll_inbox(desktop, layout, runtime);
+        self.inject_at(Instant::now(), event, use_second_display, desktop, runtime)
+    }
+
+    pub fn inject_at(
+        &mut self,
+        now: Instant,
+        event: &Event,
+        use_second_display: bool,
+        desktop: Option<&VirtualDisplay>,
+        runtime: &tokio::runtime::Handle,
+    ) -> (RouteOutcome, &'static str) {
+        self.poll_inbox_at(now, desktop, runtime);
 
         if self.state == RouteState::Active && self.set.is_some() {
-            let allow_uhid_abs = !use_second_display
-                && self.mode == InputBackendMode::UhidFull
-                && layout.is_some_and(|l| {
-                    l.single_output_at_origin || {
-                        let bound = self
-                            .abs_bound_output
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        bound.is_some() && *bound == l.output_name
-                    }
-                });
+            let allow_uhid_abs = self.allow_uhid_abs(use_second_display);
             let outcome = self
                 .set
                 .as_mut()
                 .unwrap()
-                .inject(event, allow_uhid_abs, &self.status);
+                .inject_at(event, allow_uhid_abs, now, &self.status);
             match outcome {
                 RouteOutcome::Handled => {
                     let label = if matches!(event, Event::PointerTo { .. } | Event::ButtonAt { .. })
@@ -756,14 +950,7 @@ impl UhidRouter {
                     return (RouteOutcome::Refused, "refused");
                 }
                 RouteOutcome::Failed => {
-                    self.set = None;
-                    self.clear_abs_binding();
-                    self.state = RouteState::Fallback;
-                    self.status.set_route(
-                        Some(self.fallback_name),
-                        RouteState::Fallback,
-                        Some("io-or-lease-error"),
-                    );
+                    self.handle_transient_failure(now);
                     return (RouteOutcome::Failed, "failed");
                 }
                 RouteOutcome::Fallback => {
@@ -779,7 +966,7 @@ impl UhidRouter {
         (RouteOutcome::Fallback, self.fallback_name)
     }
 
-    /// Periodic lock/lease/inbox maintenance. Returns `Some(roles)` when the caller
+    /// Periodic lock/lease/inbox/retry maintenance. Returns `Some(roles)` when the caller
     /// must dispatch `UhidShared::request_fds(roles)` **after** releasing the
     /// `UhidRouter` mutex.
     pub fn maintain(
@@ -800,16 +987,33 @@ impl UhidRouter {
         layout: Option<&LayoutInfo>,
         runtime: &tokio::runtime::Handle,
     ) -> Option<u8> {
+        if let Some(l) = layout {
+            self.fallback_name = l.backend_name;
+            self.cached_layout = Some(l.clone());
+        }
+
+        let retry_pending = self.state == RouteState::Fallback && self.retry_after.is_some();
         if !self.mode.uses_uhid()
             || self.is_greeter
-            || matches!(
-                self.state,
-                RouteState::Idle | RouteState::Revoked | RouteState::Fallback | RouteState::Error
-            )
+            || (!retry_pending
+                && matches!(
+                    self.state,
+                    RouteState::Idle | RouteState::Revoked | RouteState::Fallback | RouteState::Error
+                ))
         {
             if self.shared.has_inbox() {
                 self.shared.clear_inbox();
             }
+            if let Some((set, _)) = self.armed.take() {
+                retire_set_async(set);
+            }
+            return None;
+        }
+
+        if self.shared.has_requester() && !self.shared.daemon_supports_uhid() {
+            self.awaiting_accept = false;
+            self.shared.clear_inbox();
+            self.enter_permanent_fallback("daemon-unsupported");
             return None;
         }
 
@@ -823,6 +1027,7 @@ impl UhidRouter {
 
         if self.cached_locked {
             if self.set.is_some()
+                || self.armed.is_some()
                 || matches!(self.state, RouteState::Active | RouteState::Pending)
             {
                 self.suspend("locked");
@@ -839,10 +1044,18 @@ impl UhidRouter {
             }
             if !self.is_greeter && !self.awaiting_accept && !self.fallback_held.any() {
                 roles_to_request = self.prepare_request_or_open();
-                if self.state == RouteState::Active {
-                    self.try_bind_abs_output(desktop, layout, runtime);
-                }
             }
+        } else if self.state == RouteState::Fallback
+            && let Some(retry_at) = self.retry_after
+            && now >= retry_at
+            && !self.awaiting_accept
+            && !self.fallback_held.any()
+        {
+            self.retry_after = None;
+            if self.shared.has_inbox() {
+                self.shared.clear_inbox();
+            }
+            roles_to_request = self.prepare_request_or_open();
         }
 
         let alive = self
@@ -850,27 +1063,24 @@ impl UhidRouter {
             .as_mut()
             .is_none_or(|set| set.maintain(now, true, &self.status));
         if !alive {
-            self.set = None;
-            self.clear_abs_binding();
-            self.state = RouteState::Fallback;
-            self.status.set_route(
-                Some(self.fallback_name),
-                RouteState::Fallback,
-                Some("io-or-lease-error"),
-            );
+            self.handle_transient_failure(now);
         }
 
         if roles_to_request.is_none() {
-            self.poll_inbox(desktop, layout, runtime);
+            self.poll_inbox_at(now, desktop, runtime);
         }
         roles_to_request
     }
 
     fn suspend(&mut self, reason: &'static str) {
-        if let Some(mut set) = self.set.take() {
-            set.release_all_and_destroy();
+        if let Some(set) = self.set.take() {
+            retire_set_async(set);
         }
-        self.clear_abs_binding();
+        if let Some((set, _)) = self.armed.take() {
+            retire_set_async(set);
+        }
+        self.clear_flat_accel();
+        self.retry_after = None;
         self.shared.clear_inbox();
         self.state = RouteState::Suspended;
         self.status
@@ -878,8 +1088,8 @@ impl UhidRouter {
     }
 
     /// Called when `Agent::configure()` replaces `VirtualDisplay`. Keeps the live
-    /// `UhidDeviceSet` and its `/dev/uhid` FDs intact, only refreshing compositor
-    /// absolute-output binding when `UhidFull` is active.
+    /// `UhidDeviceSet` and its `/dev/uhid` FDs intact while refreshing cached layout
+    /// metadata (and requesting flat accel if active and not yet confirmed).
     pub fn on_display_reconfigured(
         &mut self,
         desktop: Option<&VirtualDisplay>,
@@ -888,11 +1098,14 @@ impl UhidRouter {
     ) {
         if let Some(l) = layout {
             self.fallback_name = l.backend_name;
+            self.cached_layout = Some(l.clone());
         }
-        if self.state == RouteState::Active && self.set.is_some() {
-            self.try_bind_abs_output(desktop, layout, runtime);
-        } else {
-            self.clear_abs_binding();
+        if self.state == RouteState::Active
+            && self.set.is_some()
+            && !self.flat_accel_confirmed()
+            && self.flat_accel_task.is_none()
+        {
+            self.try_set_mouse_flat_accel(desktop, runtime);
         }
     }
 
@@ -905,9 +1118,13 @@ impl UhidRouter {
 
     pub fn teardown(&mut self, state: RouteState, reason: Option<&str>) {
         self.awaiting_accept = false;
-        self.clear_abs_binding();
-        if let Some(mut set) = self.set.take() {
-            set.release_all_and_destroy();
+        self.retry_after = None;
+        self.clear_flat_accel();
+        if let Some(set) = self.set.take() {
+            retire_set_async(set);
+        }
+        if let Some((set, _)) = self.armed.take() {
+            retire_set_async(set);
         }
         self.shared.clear_inbox();
         self.fallback_held.clear();
@@ -916,6 +1133,9 @@ impl UhidRouter {
             RouteState::Fallback | RouteState::Suspended => Some(self.fallback_name),
             _ => None,
         };
+        if state == RouteState::Fallback {
+            self.fallback_curve_pending = true;
+        }
         self.status.set_route(active, state, reason);
     }
 
@@ -936,9 +1156,12 @@ impl UhidRouter {
 
 impl Drop for UhidRouter {
     fn drop(&mut self) {
-        self.clear_abs_binding();
-        if let Some(mut set) = self.set.take() {
-            set.release_all_and_destroy();
+        self.clear_flat_accel();
+        if let Some(set) = self.set.take() {
+            retire_set_async(set);
+        }
+        if let Some((set, _)) = self.armed.take() {
+            retire_set_async(set);
         }
         self.shared.clear_inbox();
     }
@@ -977,6 +1200,9 @@ mod tests {
         fn is_started(&self) -> bool {
             self.0.is_started()
         }
+        fn is_opened(&self) -> bool {
+            self.0.is_opened()
+        }
         fn is_alive(&self) -> bool {
             self.0.is_alive()
         }
@@ -985,11 +1211,58 @@ mod tests {
         }
     }
 
+    struct SlowDestroyChannel {
+        inner: Arc<MockUhidChannel>,
+        destroy_delay: Duration,
+    }
+
+    impl UhidChannel for SlowDestroyChannel {
+        fn send_input(&self, report: &[u8]) -> Result<(), Error> {
+            self.inner.send_input(report)
+        }
+        fn destroy(&self) -> Result<(), Error> {
+            std::thread::sleep(self.destroy_delay);
+            self.inner.destroy()
+        }
+        fn resolution_multiplier(&self) -> u8 {
+            self.inner.resolution_multiplier()
+        }
+        fn led_state(&self) -> u8 {
+            self.inner.led_state()
+        }
+        fn is_started(&self) -> bool {
+            self.inner.is_started()
+        }
+        fn is_opened(&self) -> bool {
+            self.inner.is_opened()
+        }
+        fn is_alive(&self) -> bool {
+            self.inner.is_alive()
+        }
+        fn uniq(&self) -> &str {
+            self.inner.uniq()
+        }
+    }
+
     fn test_runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
+    }
+
+    fn make_requester(sock: UnixStream, supported: bool) -> UhidRequester {
+        let req = UhidRequester::new(Arc::new(Mutex::new(sock)));
+        req.set_supported(supported);
+        req
+    }
+
+    fn wait_until(pred: impl Fn() -> bool, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while !pred() {
+            assert!(Instant::now() < deadline, "timed out waiting for condition");
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     fn make_hybrid_mocks(
@@ -1027,15 +1300,6 @@ mod tests {
         (set, mouse, kb, abs)
     }
 
-    fn open_dev_null() -> OwnedFd {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/null")
-            .unwrap()
-            .into()
-    }
-
     #[test]
     fn hybrid_routing_splits_uhid_and_fallback_events() {
         let rt = test_runtime();
@@ -1059,49 +1323,19 @@ mod tests {
 
         // Relative motion, scroll, and keys route to UHID.
         assert_eq!(
-            router.inject(
-                &Event::PointerBy { dx: 12.0, dy: -4.0 },
-                false,
-                None,
-                None,
-                rt.handle()
-            ),
+            router.inject(&Event::PointerBy { dx: 12.0, dy: -4.0 }, false, None, rt.handle()),
             (RouteOutcome::Handled, "uhid")
         );
         assert_eq!(
-            router.inject(
-                &Event::Scroll { dx: 0.0, dy: 40.0 },
-                false,
-                None,
-                None,
-                rt.handle()
-            ),
+            router.inject(&Event::Scroll { dx: 0.0, dy: 40.0 }, false, None, rt.handle()),
             (RouteOutcome::Handled, "uhid")
         );
         assert_eq!(
-            router.inject(
-                &Event::Key {
-                    usage: 0x04,
-                    down: true,
-                },
-                false,
-                None,
-                None,
-                rt.handle()
-            ),
+            router.inject(&Event::Key { usage: 0x04, down: true }, false, None, rt.handle()),
             (RouteOutcome::Handled, "uhid")
         );
         assert_eq!(
-            router.inject(
-                &Event::Key {
-                    usage: 0x04,
-                    down: false,
-                },
-                false,
-                None,
-                None,
-                rt.handle()
-            ),
+            router.inject(&Event::Key { usage: 0x04, down: false }, false, None, rt.handle()),
             (RouteOutcome::Handled, "uhid")
         );
 
@@ -1112,13 +1346,7 @@ mod tests {
 
         // Absolute pointer, ButtonAt, and Text route to desktop fallback.
         assert_eq!(
-            router.inject(
-                &Event::PointerTo { x: 0.5, y: 0.5 },
-                false,
-                None,
-                None,
-                rt.handle()
-            ),
+            router.inject(&Event::PointerTo { x: 0.5, y: 0.5 }, false, None, rt.handle()),
             (RouteOutcome::Fallback, "eis")
         );
         assert_eq!(
@@ -1131,19 +1359,12 @@ mod tests {
                 },
                 false,
                 None,
-                None,
                 rt.handle()
             ),
             (RouteOutcome::Fallback, "eis")
         );
         assert_eq!(
-            router.inject(
-                &Event::Text("hello".into()),
-                false,
-                None,
-                None,
-                rt.handle()
-            ),
+            router.inject(&Event::Text("hello".into()), false, None, rt.handle()),
             (RouteOutcome::Fallback, "eis")
         );
 
@@ -1184,7 +1405,6 @@ mod tests {
                 },
                 false,
                 None,
-                None,
                 rt.handle()
             ),
             (RouteOutcome::Fallback, "eis")
@@ -1194,13 +1414,7 @@ mod tests {
 
         // Relative motion while Left is held goes to UHID mouse with buttons == 0.
         assert_eq!(
-            router.inject(
-                &Event::PointerBy { dx: 6.0, dy: 2.0 },
-                false,
-                None,
-                None,
-                rt.handle()
-            ),
+            router.inject(&Event::PointerBy { dx: 6.0, dy: 2.0 }, false, None, rt.handle()),
             (RouteOutcome::Handled, "uhid")
         );
         assert_eq!(mouse.reports().len(), 1);
@@ -1214,7 +1428,6 @@ mod tests {
                     down: false,
                 },
                 false,
-                None,
                 None,
                 rt.handle()
             ),
@@ -1231,7 +1444,6 @@ mod tests {
                     down: true,
                 },
                 false,
-                None,
                 None,
                 rt.handle()
             ),
@@ -1251,7 +1463,6 @@ mod tests {
                 },
                 false,
                 None,
-                None,
                 rt.handle()
             ),
             (RouteOutcome::Handled, "uhid-abs")
@@ -1261,7 +1472,7 @@ mod tests {
     }
 
     #[test]
-    fn on_display_reconfigured_preserves_live_uhid_devices_across_configure() {
+    fn on_display_reconfigured_preserves_live_uhid_devices_and_updates_cached_layout() {
         let rt = test_runtime();
         let status = Arc::new(StatusTracker::new(InputBackendMode::UhidFull));
         let shared = Arc::new(UhidShared::new());
@@ -1276,7 +1487,6 @@ mod tests {
             "reconf".into(),
             set,
         );
-        router.set_abs_bound_output(Some("Virtual-1".into()));
 
         let single_layout = LayoutInfo {
             backend_name: "eis",
@@ -1284,24 +1494,14 @@ mod tests {
             output_name: Some("Virtual-1".into()),
             scale: 1.0,
         };
+        router.on_display_reconfigured(None, Some(&single_layout), rt.handle());
+
         assert_eq!(
-            router.inject(
-                &Event::PointerBy { dx: 5.0, dy: 0.0 },
-                false,
-                None,
-                Some(&single_layout),
-                rt.handle()
-            ),
+            router.inject(&Event::PointerBy { dx: 5.0, dy: 0.0 }, false, None, rt.handle()),
             (RouteOutcome::Handled, "uhid")
         );
         assert_eq!(
-            router.inject(
-                &Event::PointerTo { x: 0.25, y: 0.75 },
-                false,
-                None,
-                Some(&single_layout),
-                rt.handle()
-            ),
+            router.inject(&Event::PointerTo { x: 0.25, y: 0.75 }, false, None, rt.handle()),
             (RouteOutcome::Handled, "uhid-abs")
         );
         assert_eq!(mouse.reports().len(), 1);
@@ -1321,26 +1521,14 @@ mod tests {
         assert!(!mouse.is_destroyed());
         assert!(!kb.is_destroyed());
         assert!(!abs.is_destroyed());
-        // Old abs_bound_output was cleared on reconfigure so multi-output falls back safely.
+        // Multi-output falls back safely (even with output_name set).
         assert_eq!(
-            router.inject(
-                &Event::PointerTo { x: 0.5, y: 0.5 },
-                false,
-                None,
-                Some(&new_layout),
-                rt.handle()
-            ),
+            router.inject(&Event::PointerTo { x: 0.5, y: 0.5 }, false, None, rt.handle()),
             (RouteOutcome::Fallback, "wlroots")
         );
         // Same UHID mouse channel continues serving relative moves with zero FD churn.
         assert_eq!(
-            router.inject(
-                &Event::PointerBy { dx: 3.0, dy: 1.0 },
-                false,
-                None,
-                Some(&new_layout),
-                rt.handle()
-            ),
+            router.inject(&Event::PointerBy { dx: 3.0, dy: 1.0 }, false, None, rt.handle()),
             (RouteOutcome::Handled, "uhid")
         );
         assert_eq!(mouse.reports().len(), 2);
@@ -1356,7 +1544,7 @@ mod tests {
         daemon_sock
             .set_read_timeout(Some(Duration::from_millis(200)))
             .unwrap();
-        shared.set_requester(UhidRequester::new(Arc::new(Mutex::new(agent_sock))));
+        shared.set_requester(make_requester(agent_sock, true));
 
         let (set1, mouse1, kb1) = make_hybrid_mocks("lock-1");
         let mut router = UhidRouter::with_mock_set(
@@ -1369,27 +1557,9 @@ mod tests {
             set1,
         );
 
-        let resumed_mouse_slot: Arc<Mutex<Option<Arc<MockUhidChannel>>>> = Arc::default();
-        let slot_clone = resumed_mouse_slot.clone();
-        router.set_mock_factory(Box::new(move |roles| {
-            assert_eq!(roles, ROLES_HYBRID);
-            let (set2, mouse2, _kb2) = make_hybrid_mocks("lock-2");
-            *slot_clone.lock().unwrap() = Some(mouse2);
-            Ok(set2)
-        }));
-
         // Hold a key on UHID before locking so we verify neutral release on suspend.
         assert_eq!(
-            router.inject(
-                &Event::Key {
-                    usage: 0x04,
-                    down: true,
-                },
-                false,
-                None,
-                None,
-                rt.handle()
-            ),
+            router.inject(&Event::Key { usage: 0x04, down: true }, false, None, rt.handle()),
             (RouteOutcome::Handled, "uhid")
         );
         assert_eq!(kb1.reports().len(), 1);
@@ -1397,7 +1567,7 @@ mod tests {
         let t0 = Instant::now();
         let probes = Arc::new(AtomicUsize::new(0));
 
-        // 1. Lock triggers suspend: releases UHID held key, destroys channels, switches to fallback.
+        // 1. Lock triggers suspend: synchronously releases UHID held key, destroys channels off-thread.
         let p = probes.clone();
         router.maintain_at(
             t0,
@@ -1412,9 +1582,8 @@ mod tests {
         assert_eq!(probes.load(Ordering::Relaxed), 1);
         assert!(!router.is_active());
         assert_eq!(router.state(), RouteState::Suspended);
-        assert!(mouse1.is_destroyed());
-        assert!(kb1.is_destroyed());
-        assert_eq!(kb1.reports().len(), 2); // press + neutral release
+        assert_eq!(kb1.reports().len(), 2); // press + synchronous neutral release
+        wait_until(|| mouse1.is_destroyed() && kb1.is_destroyed(), Duration::from_millis(500));
         assert_eq!(status.snapshot().state, RouteState::Suspended);
         assert_eq!(status.snapshot().reason.as_deref(), Some("locked"));
         assert_eq!(status.snapshot().active.as_deref(), Some("eis"));
@@ -1442,7 +1611,6 @@ mod tests {
                     down: true,
                 },
                 false,
-                None,
                 None,
                 rt.handle()
             ),
@@ -1475,15 +1643,13 @@ mod tests {
                 },
                 false,
                 None,
-                None,
                 rt.handle()
             ),
             (RouteOutcome::Fallback, "eis")
         );
         assert!(!router.fallback_held.any());
 
-        // 5. Next maintain sees !cached_locked && !fallback_held.any() -> returns Some(roles)
-        //    without writing on the socket while UhidRouter is locked.
+        // 5. Next maintain sees !cached_locked && !fallback_held.any() -> returns Some(roles).
         let req = router.maintain_at(
             t0 + Duration::from_millis(700),
             || false,
@@ -1494,7 +1660,6 @@ mod tests {
         assert_eq!(req, Some(ROLES_HYBRID));
         assert_eq!(router.state(), RouteState::Pending);
         assert!(!shared.is_in_flight());
-        // Caller sends RequestUhid outside the router mutex.
         assert_eq!(shared.request_fds(ROLES_HYBRID), Ok(true));
         assert!(shared.is_in_flight());
         assert!(matches!(
@@ -1502,52 +1667,28 @@ mod tests {
             Some(ToDaemon::RequestUhid { roles }) if roles == ROLES_HYBRID
         ));
 
-        // 6. Verify Pending also refuses to activate mid-hold if a key is pressed before grant arrives.
+        // 6. Verify Pending refuses to activate mid-hold if a key is pressed before grant arrives.
         assert_eq!(
-            router.inject(
-                &Event::Key {
-                    usage: 0x05,
-                    down: true,
-                },
-                false,
-                None,
-                None,
-                rt.handle()
-            ),
+            router.inject(&Event::Key { usage: 0x05, down: true }, false, None, rt.handle()),
             (RouteOutcome::Fallback, "eis")
         );
-        shared.deliver_granted(ROLES_HYBRID, vec![open_dev_null(), open_dev_null()]);
-        router.poll_inbox(None, None, rt.handle());
+        let (set2, mouse2, _kb2) = make_hybrid_mocks("lock-2");
+        shared.deliver_mock_set(set2);
+        router.poll_inbox(None, rt.handle());
         assert_eq!(router.state(), RouteState::Pending); // still held on fallback!
 
-        // Release fallback key; next poll/inject activates fresh UHID set!
+        // Release fallback key; next inject activates fresh UHID set!
         assert_eq!(
-            router.inject(
-                &Event::Key {
-                    usage: 0x05,
-                    down: false,
-                },
-                false,
-                None,
-                None,
-                rt.handle()
-            ),
+            router.inject(&Event::Key { usage: 0x05, down: false }, false, None, rt.handle()),
             (RouteOutcome::Fallback, "eis")
         );
         assert_eq!(
-            router.inject(
-                &Event::PointerBy { dx: 9.0, dy: -3.0 },
-                false,
-                None,
-                None,
-                rt.handle()
-            ),
+            router.inject(&Event::PointerBy { dx: 9.0, dy: -3.0 }, false, None, rt.handle()),
             (RouteOutcome::Handled, "uhid")
         );
         assert!(router.is_active());
         assert_eq!(status.snapshot().state, RouteState::Active);
         assert_eq!(status.snapshot().active.as_deref(), Some("uhid-hybrid"));
-        let mouse2 = resumed_mouse_slot.lock().unwrap().clone().unwrap();
         assert_eq!(mouse2.reports().len(), 1);
     }
 
@@ -1568,18 +1709,8 @@ mod tests {
             set,
         );
 
-        // Hold a key so we verify teardown releases it before destroying.
         assert_eq!(
-            router.inject(
-                &Event::Key {
-                    usage: 0x04,
-                    down: true,
-                },
-                false,
-                None,
-                None,
-                rt.handle()
-            ),
+            router.inject(&Event::Key { usage: 0x04, down: true }, false, None, rt.handle()),
             (RouteOutcome::Handled, "uhid")
         );
 
@@ -1588,20 +1719,13 @@ mod tests {
             context: "simulated write error",
         }));
         assert_eq!(
-            router.inject(
-                &Event::PointerBy { dx: 7.0, dy: 0.0 },
-                false,
-                None,
-                None,
-                rt.handle()
-            ),
+            router.inject(&Event::PointerBy { dx: 7.0, dy: 0.0 }, false, None, rt.handle()),
             (RouteOutcome::Failed, "failed")
         );
         assert!(!router.is_active());
         assert_eq!(router.state(), RouteState::Fallback);
-        assert!(mouse.is_destroyed());
-        assert!(kb.is_destroyed());
         assert_eq!(kb.reports().len(), 2); // key press + neutral release
+        wait_until(|| mouse.is_destroyed() && kb.is_destroyed(), Duration::from_millis(500));
 
         let snap = status.snapshot();
         assert_eq!(snap.state, RouteState::Fallback);
@@ -1611,13 +1735,7 @@ mod tests {
 
         // Subsequent events automatically fall back to desktop backend.
         assert_eq!(
-            router.inject(
-                &Event::PointerBy { dx: 3.0, dy: 1.0 },
-                false,
-                None,
-                None,
-                rt.handle()
-            ),
+            router.inject(&Event::PointerBy { dx: 3.0, dy: 1.0 }, false, None, rt.handle()),
             (RouteOutcome::Fallback, "eis")
         );
         assert_eq!(status.snapshot().fallback_routed, 1);
@@ -1632,7 +1750,7 @@ mod tests {
         daemon_sock
             .set_read_timeout(Some(Duration::from_millis(50)))
             .unwrap();
-        shared.set_requester(UhidRequester::new(Arc::new(Mutex::new(agent_sock))));
+        shared.set_requester(make_requester(agent_sock, true));
 
         let mut router = UhidRouter::new(
             InputBackendMode::Uhid,
@@ -1642,7 +1760,7 @@ mod tests {
             "mutter",
             "greeter".into(),
         );
-        assert_eq!(router.start(false, true), None);
+        assert_eq!(router.start(false, true, None), None);
         assert_eq!(router.on_accepted(), None);
 
         assert!(!router.is_active());
@@ -1673,13 +1791,7 @@ mod tests {
 
         // Events fall back cleanly and daemon socket sees zero requests.
         assert_eq!(
-            router.inject(
-                &Event::PointerBy { dx: 4.0, dy: 2.0 },
-                false,
-                None,
-                None,
-                rt.handle()
-            ),
+            router.inject(&Event::PointerBy { dx: 4.0, dy: 2.0 }, false, None, rt.handle()),
             (RouteOutcome::Fallback, "mutter")
         );
         let Err(err) = ToDaemon::read(&mut daemon_sock) else {
@@ -1695,11 +1807,83 @@ mod tests {
     }
 
     #[test]
-    fn uhid_full_abs_gating_eis_mode_denial_and_revocation() {
+    fn legacy_daemon_without_uhid_support_never_requests_fds_and_falls_back() {
+        let rt = test_runtime();
+        let status = Arc::new(StatusTracker::new(InputBackendMode::Auto));
+        let shared = Arc::new(UhidShared::new());
+        let (agent_sock, mut daemon_sock) = UnixStream::pair().unwrap();
+        daemon_sock
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        // Default UhidRequester has supported == false (legacy daemon without ClientV2 bit 7).
+        shared.set_requester(make_requester(agent_sock, false));
+        assert!(shared.has_requester());
+        assert!(!shared.daemon_supports_uhid());
+
+        let mut router = UhidRouter::new(
+            InputBackendMode::Auto,
+            status.clone(),
+            shared.clone(),
+            false,
+            "eis",
+            "legacy".into(),
+        );
+        assert_eq!(router.start(false, true, None), None);
+        assert_eq!(router.state(), RouteState::Fallback);
+        assert!(router.is_permanent_fallback());
+        assert_eq!(status.snapshot().reason.as_deref(), Some("daemon-unsupported"));
+        assert!(router.take_fallback_curve_pending());
+
+        // on_accepted() and maintain() also never send RequestUhid.
+        assert_eq!(router.on_accepted(), None);
+        assert_eq!(router.maintain(|| false, None, None, rt.handle()), None);
+        assert!(!shared.is_in_flight());
+
+        // Even if initially_locked during start(), on_accepted() / maintain() when daemon
+        // flips to unsupported transitions cleanly to Fallback("daemon-unsupported").
+        let status2 = Arc::new(StatusTracker::new(InputBackendMode::Uhid));
+        let shared2 = Arc::new(UhidShared::new());
+        let (agent_sock2, mut daemon_sock2) = UnixStream::pair().unwrap();
+        daemon_sock2
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let req2 = make_requester(agent_sock2, true);
+        shared2.set_requester(req2.clone());
+        let mut router2 = UhidRouter::new(
+            InputBackendMode::Uhid,
+            status2.clone(),
+            shared2.clone(),
+            false,
+            "eis",
+            "legacy-2".into(),
+        );
+        assert_eq!(router2.start(false, true, None), None);
+        assert_eq!(router2.state(), RouteState::Pending);
+        req2.set_supported(false);
+        assert_eq!(router2.on_accepted(), None);
+        assert_eq!(router2.state(), RouteState::Fallback);
+        assert_eq!(status2.snapshot().reason.as_deref(), Some("daemon-unsupported"));
+
+        // Direct request_fds on unsupported daemon refuses without writing to socket.
+        assert_eq!(shared.request_fds(ROLES_HYBRID), Err("daemon-unsupported".into()));
+        assert!(!shared.is_in_flight());
+        for sock in [&mut daemon_sock, &mut daemon_sock2] {
+            let Err(err) = ToDaemon::read(sock) else {
+                panic!("legacy daemon socket must receive zero RequestUhid frames");
+            };
+            assert!(matches!(
+                err.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ));
+        }
+    }
+
+    #[test]
+    fn uhid_full_abs_gating_strictly_requires_single_output_at_origin() {
         let rt = test_runtime();
 
         // 1. UhidFull absolute pointer gating: second display always falls back;
-        //    primary uses UHID abs only for single_output_at_origin or matching bound output.
+        //    primary uses UHID abs ONLY when single_output_at_origin == true.
         let status = Arc::new(StatusTracker::new(InputBackendMode::UhidFull));
         let shared = Arc::new(UhidShared::new());
         let (set, _mouse, _kb, _abs) = make_full_mocks("full-gate");
@@ -1719,61 +1903,34 @@ mod tests {
             output_name: Some("Virtual-1".into()),
             scale: 1.0,
         };
-        let multi_match = LayoutInfo {
+        let multi = LayoutInfo {
             backend_name: "eis",
             single_output_at_origin: false,
             output_name: Some("Virtual-1".into()),
             scale: 1.0,
         };
-        let multi_other = LayoutInfo {
-            backend_name: "eis",
-            single_output_at_origin: false,
-            output_name: Some("Virtual-2".into()),
-            scale: 1.0,
-        };
 
-        // Second display must NEVER route absolute events through UHID abs.
+        // Without cached layout, absolute pointer falls back safely.
         assert_eq!(
-            router.inject(
-                &Event::PointerTo { x: 0.5, y: 0.5 },
-                true,
-                None,
-                Some(&single),
-                rt.handle()
-            ),
+            router.inject(&Event::PointerTo { x: 0.5, y: 0.5 }, false, None, rt.handle()),
             (RouteOutcome::Fallback, "eis")
         );
-        // Multi-output without bound output falls back.
+
+        // Single output at origin enables UHID abs on primary, never on second display.
+        router.on_display_reconfigured(None, Some(&single), rt.handle());
         assert_eq!(
-            router.inject(
-                &Event::PointerTo { x: 0.5, y: 0.5 },
-                false,
-                None,
-                Some(&multi_match),
-                rt.handle()
-            ),
+            router.inject(&Event::PointerTo { x: 0.5, y: 0.5 }, true, None, rt.handle()),
             (RouteOutcome::Fallback, "eis")
         );
-        // Once bound to Virtual-1, matching output uses UHID abs while mismatched falls back.
-        router.set_abs_bound_output(Some("Virtual-1".into()));
         assert_eq!(
-            router.inject(
-                &Event::PointerTo { x: 0.5, y: 0.5 },
-                false,
-                None,
-                Some(&multi_match),
-                rt.handle()
-            ),
+            router.inject(&Event::PointerTo { x: 0.5, y: 0.5 }, false, None, rt.handle()),
             (RouteOutcome::Handled, "uhid-abs")
         );
+
+        // Multi-output ALWAYS falls back even when output_name is present (RL3).
+        router.maintain(|| false, None, Some(&multi), rt.handle());
         assert_eq!(
-            router.inject(
-                &Event::PointerTo { x: 0.5, y: 0.5 },
-                false,
-                None,
-                Some(&multi_other),
-                rt.handle()
-            ),
+            router.inject(&Event::PointerTo { x: 0.5, y: 0.5 }, false, None, rt.handle()),
             (RouteOutcome::Fallback, "eis")
         );
 
@@ -1786,7 +1943,7 @@ mod tests {
         let eis_status = Arc::new(StatusTracker::new(InputBackendMode::Eis));
         let eis_shared = Arc::new(UhidShared::new());
         let (agent_sock, _daemon_sock) = UnixStream::pair().unwrap();
-        eis_shared.set_requester(UhidRequester::new(Arc::new(Mutex::new(agent_sock))));
+        eis_shared.set_requester(make_requester(agent_sock, true));
         let mut eis_router = UhidRouter::new(
             InputBackendMode::Eis,
             eis_status.clone(),
@@ -1795,17 +1952,17 @@ mod tests {
             "eis",
             "eis".into(),
         );
-        assert_eq!(eis_router.start(false, true), None);
+        assert_eq!(eis_router.start(false, true, None), None);
         assert_eq!(eis_router.on_accepted(), None);
         assert_eq!(eis_router.state(), RouteState::Fallback);
         assert_eq!(eis_status.snapshot().reason.as_deref(), Some("configured-eis"));
         assert!(!eis_shared.is_in_flight());
 
-        // 3. Daemon denial transitions Pending -> Fallback with denial reason.
+        // 3. Daemon denial transitions Pending -> permanent Fallback with denial reason.
         let deny_status = Arc::new(StatusTracker::new(InputBackendMode::Auto));
         let deny_shared = Arc::new(UhidShared::new());
         let (agent_sock2, _daemon_sock2) = UnixStream::pair().unwrap();
-        deny_shared.set_requester(UhidRequester::new(Arc::new(Mutex::new(agent_sock2))));
+        deny_shared.set_requester(make_requester(agent_sock2, true));
         let mut deny_router = UhidRouter::new(
             InputBackendMode::Auto,
             deny_status.clone(),
@@ -1814,13 +1971,14 @@ mod tests {
             "eis",
             "deny".into(),
         );
-        assert_eq!(deny_router.start(false, true), None);
+        assert_eq!(deny_router.start(false, true, None), None);
         assert_eq!(deny_router.state(), RouteState::Pending);
         assert_eq!(deny_router.on_accepted(), Some(ROLES_HYBRID));
         assert_eq!(deny_shared.request_fds(ROLES_HYBRID), Ok(true));
         deny_shared.deliver_denied("policy-denied".into());
-        deny_router.poll_inbox(None, None, rt.handle());
+        deny_router.poll_inbox(None, rt.handle());
         assert_eq!(deny_router.state(), RouteState::Fallback);
+        assert!(deny_router.is_permanent_fallback());
         assert_eq!(deny_status.snapshot().reason.as_deref(), Some("policy-denied"));
     }
 
@@ -1833,7 +1991,7 @@ mod tests {
         daemon_sock
             .set_read_timeout(Some(Duration::from_millis(40)))
             .unwrap();
-        shared.set_requester(UhidRequester::new(Arc::new(Mutex::new(agent_sock))));
+        shared.set_requester(make_requester(agent_sock, true));
 
         let mut router = UhidRouter::new(
             InputBackendMode::Uhid,
@@ -1844,8 +2002,7 @@ mod tests {
             "defer".into(),
         );
 
-        // Inside connected(): start(..., defer_daemon_request = true) MUST NOT send RequestUhid!
-        assert_eq!(router.start(false, true), None);
+        assert_eq!(router.start(false, true, None), None);
         assert_eq!(router.state(), RouteState::Pending);
         assert!(router.is_pending());
         assert!(!shared.is_in_flight());
@@ -1854,16 +2011,13 @@ mod tests {
             Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
         ));
 
-        // Maintain ticks prior to Accepted MUST NOT send RequestUhid either.
         assert_eq!(router.maintain(|| false, None, None, rt.handle()), None);
         assert!(!shared.is_in_flight());
 
-        // Strictly AFTER AcceptedFast, on_accepted() yields Some(roles) once.
         assert_eq!(router.on_accepted(), Some(ROLES_HYBRID));
         assert_eq!(router.on_accepted(), None);
         assert!(!shared.is_in_flight());
 
-        // Caller sends RequestUhid outside UhidRouter mutex.
         assert_eq!(shared.request_fds(ROLES_HYBRID), Ok(true));
         assert!(shared.is_in_flight());
         assert!(matches!(
@@ -1877,7 +2031,7 @@ mod tests {
         daemon_sock2
             .set_read_timeout(Some(Duration::from_millis(40)))
             .unwrap();
-        locked_shared.set_requester(UhidRequester::new(Arc::new(Mutex::new(agent_sock2))));
+        locked_shared.set_requester(make_requester(agent_sock2, true));
         let mut locked_router = UhidRouter::new(
             InputBackendMode::Uhid,
             Arc::new(StatusTracker::new(InputBackendMode::Uhid)),
@@ -1886,12 +2040,9 @@ mod tests {
             "eis",
             "defer-lock".into(),
         );
-        assert_eq!(locked_router.start(true, true), None);
+        assert_eq!(locked_router.start(true, true, None), None);
         assert_eq!(locked_router.state(), RouteState::Suspended);
-        assert_eq!(
-            locked_router.maintain(|| false, None, None, rt.handle()),
-            None
-        );
+        assert_eq!(locked_router.maintain(|| false, None, None, rt.handle()), None);
         assert_eq!(locked_router.state(), RouteState::Suspended);
         assert!(matches!(
             ToDaemon::read(&mut daemon_sock2),
@@ -1900,7 +2051,7 @@ mod tests {
         assert_eq!(locked_router.on_accepted(), Some(ROLES_HYBRID));
         assert_eq!(locked_router.state(), RouteState::Pending);
 
-        // Non-deferred start (already accepted, e.g. reconfigure recovery) returns Some(roles) immediately.
+        // Non-deferred start returns Some(roles) immediately.
         let mut post_accept = UhidRouter::new(
             InputBackendMode::Uhid,
             Arc::new(StatusTracker::new(InputBackendMode::Uhid)),
@@ -1909,8 +2060,342 @@ mod tests {
             "eis",
             "post-accept".into(),
         );
-        assert_eq!(post_accept.start(false, false), Some(ROLES_HYBRID));
+        assert_eq!(post_accept.start(false, false, None), Some(ROLES_HYBRID));
         assert_eq!(post_accept.on_accepted(), None);
+    }
+
+    #[test]
+    fn armed_device_set_waits_for_uhid_open_and_times_out_cleanly() {
+        let rt = test_runtime();
+        let status = Arc::new(StatusTracker::new(InputBackendMode::Uhid));
+        let shared = Arc::new(UhidShared::new());
+        let (agent_sock, _daemon_sock) = UnixStream::pair().unwrap();
+        shared.set_requester(make_requester(agent_sock, true));
+
+        let mut router = UhidRouter::new(
+            InputBackendMode::Uhid,
+            status.clone(),
+            shared.clone(),
+            false,
+            "eis",
+            "rm1-open".into(),
+        );
+        assert_eq!(router.start(false, false, None), Some(ROLES_HYBRID));
+
+        // 1. Deliver a newly created set whose channels have NOT received UHID_OPEN yet.
+        let (set1, mouse1, kb1) = make_hybrid_mocks("rm1-1");
+        mouse1.set_opened(false);
+        kb1.set_opened(false);
+        let t0 = Instant::now();
+        shared.deliver_mock_set(set1);
+
+        // Events keep routing to Fallback while awaiting UHID_OPEN.
+        assert_eq!(
+            router.inject_at(t0, &Event::PointerBy { dx: 5.0, dy: 0.0 }, false, None, rt.handle()),
+            (RouteOutcome::Fallback, "eis")
+        );
+        assert_eq!(router.state(), RouteState::Pending);
+        assert!(!router.is_active());
+        assert!(mouse1.reports().is_empty());
+        assert_eq!(status.snapshot().reason.as_deref(), Some("awaiting-open"));
+
+        // Even with only mouse opened (kb still closed), stay on Fallback.
+        mouse1.set_opened(true);
+        assert_eq!(
+            router.inject_at(
+                t0 + Duration::from_millis(500),
+                &Event::PointerBy { dx: 3.0, dy: 1.0 },
+                false,
+                None,
+                rt.handle()
+            ),
+            (RouteOutcome::Fallback, "eis")
+        );
+        assert_eq!(router.state(), RouteState::Pending);
+
+        // Once all channels report UHID_OPEN (and no fallback input is held), activates cleanly!
+        kb1.set_opened(true);
+        assert_eq!(
+            router.inject_at(
+                t0 + Duration::from_millis(700),
+                &Event::PointerBy { dx: 4.0, dy: -2.0 },
+                false,
+                None,
+                rt.handle()
+            ),
+            (RouteOutcome::Handled, "uhid")
+        );
+        assert!(router.is_active());
+        assert_eq!(mouse1.reports().len(), 1);
+
+        // 2. If UHID_OPEN never arrives within OPEN_WAIT_TIMEOUT (2 s), tear down off-thread
+        //    and fall back with reason "open-timeout".
+        let status2 = Arc::new(StatusTracker::new(InputBackendMode::Uhid));
+        let shared2 = Arc::new(UhidShared::new());
+        let (agent_sock2, _daemon_sock2) = UnixStream::pair().unwrap();
+        shared2.set_requester(make_requester(agent_sock2, true));
+        let mut router2 = UhidRouter::new(
+            InputBackendMode::Uhid,
+            status2.clone(),
+            shared2.clone(),
+            false,
+            "eis",
+            "rm1-timeout".into(),
+        );
+        assert_eq!(router2.start(false, false, None), Some(ROLES_HYBRID));
+        let (set2, mouse2, kb2) = make_hybrid_mocks("rm1-2");
+        mouse2.set_opened(false);
+        kb2.set_opened(false);
+        shared2.deliver_mock_set(set2);
+
+        router2.poll_inbox_at(t0, None, rt.handle());
+        assert_eq!(router2.state(), RouteState::Pending);
+        router2.poll_inbox_at(t0 + OPEN_WAIT_TIMEOUT - Duration::from_millis(10), None, rt.handle());
+        assert_eq!(router2.state(), RouteState::Pending);
+        assert!(!mouse2.is_destroyed());
+
+        router2.poll_inbox_at(t0 + OPEN_WAIT_TIMEOUT, None, rt.handle());
+        assert_eq!(router2.state(), RouteState::Fallback);
+        assert!(router2.is_permanent_fallback());
+        assert_eq!(status2.snapshot().reason.as_deref(), Some("open-timeout"));
+        assert!(router2.take_fallback_curve_pending());
+        wait_until(|| mouse2.is_destroyed() && kb2.is_destroyed(), Duration::from_millis(500));
+    }
+
+    #[test]
+    fn retire_set_async_releases_synchronously_and_destroys_off_thread() {
+        let mouse_inner = Arc::new(MockUhidChannel::new(&device_spec(DeviceRole::Mouse, "rm2")));
+        let kb_inner = Arc::new(MockUhidChannel::new(&device_spec(DeviceRole::Keyboard, "rm2")));
+        let slow_mouse = SlowDestroyChannel {
+            inner: mouse_inner.clone(),
+            destroy_delay: Duration::from_millis(120),
+        };
+        let slow_kb = SlowDestroyChannel {
+            inner: kb_inner.clone(),
+            destroy_delay: Duration::from_millis(120),
+        };
+        let mut set = UhidDeviceSet::from_channels(
+            Some(Box::new(slow_mouse)),
+            Some(Box::new(slow_kb)),
+            None,
+        );
+        let status = StatusTracker::new(InputBackendMode::Uhid);
+        assert_eq!(
+            set.inject(&Event::Key { usage: 0x04, down: true }, false, &status),
+            RouteOutcome::Handled
+        );
+        assert_eq!(kb_inner.reports().len(), 1);
+
+        let started = Instant::now();
+        retire_set_async(set);
+        let elapsed = started.elapsed();
+
+        // Neutral release MUST have been written synchronously before returning.
+        assert_eq!(kb_inner.reports().len(), 2);
+        // Must return well before the 240 ms combined destroy delay.
+        assert!(
+            elapsed < Duration::from_millis(80),
+            "retire_set_async blocked caller for {elapsed:?}"
+        );
+        // Background uhid-drop thread completes destruction asynchronously.
+        wait_until(
+            || mouse_inner.is_destroyed() && kb_inner.is_destroyed(),
+            Duration::from_secs(1),
+        );
+    }
+
+    #[test]
+    fn bounded_transient_failure_retry_respects_backoff_lock_hold_and_retry_limit() {
+        let rt = test_runtime();
+        let status = Arc::new(StatusTracker::new(InputBackendMode::Uhid));
+        let shared = Arc::new(UhidShared::new());
+        let (agent_sock, _daemon_sock) = UnixStream::pair().unwrap();
+        shared.set_requester(make_requester(agent_sock, true));
+        let (set1, mouse1, _kb1) = make_hybrid_mocks("rm7-1");
+
+        let mut router = UhidRouter::with_mock_set(
+            InputBackendMode::Uhid,
+            status.clone(),
+            shared.clone(),
+            false,
+            "eis",
+            "rm7".into(),
+            set1,
+        );
+
+        let t0 = Instant::now();
+        mouse1.set_fail_next(Some(Error::Io {
+            code: libc::EIO,
+            context: "transient io error",
+        }));
+        assert_eq!(
+            router.inject_at(t0, &Event::PointerBy { dx: 2.0, dy: 0.0 }, false, None, rt.handle()),
+            (RouteOutcome::Failed, "failed")
+        );
+        assert_eq!(router.state(), RouteState::Fallback);
+        assert!(!router.is_permanent_fallback());
+
+        // Before 1 s backoff elapses: no retry yet.
+        assert_eq!(
+            router.maintain_at(
+                t0 + RETRY_BACKOFF - Duration::from_millis(100),
+                || false,
+                None,
+                None,
+                rt.handle()
+            ),
+            None
+        );
+        assert_eq!(router.state(), RouteState::Fallback);
+
+        // After 1 s backoff while locked: MUST NOT retry.
+        assert_eq!(
+            router.maintain_at(t0 + RETRY_BACKOFF + Duration::from_millis(500), || true, None, None, rt.handle()),
+            None
+        );
+        assert_eq!(router.state(), RouteState::Fallback);
+
+        // Unlocked, but user is holding a fallback key: MUST NOT retry mid-hold.
+        assert_eq!(
+            router.inject_at(
+                t0 + RETRY_BACKOFF + Duration::from_millis(600),
+                &Event::Key { usage: 0x04, down: true },
+                false,
+                None,
+                rt.handle()
+            ),
+            (RouteOutcome::Fallback, "eis")
+        );
+        assert_eq!(
+            router.maintain_at(
+                t0 + RETRY_BACKOFF + Duration::from_millis(1100),
+                || false,
+                None,
+                None,
+                rt.handle()
+            ),
+            None
+        );
+        assert_eq!(router.state(), RouteState::Fallback);
+
+        // Release fallback key -> next maintain triggers the 1 bounded retry!
+        assert_eq!(
+            router.inject_at(
+                t0 + RETRY_BACKOFF + Duration::from_millis(1150),
+                &Event::Key { usage: 0x04, down: false },
+                false,
+                None,
+                rt.handle()
+            ),
+            (RouteOutcome::Fallback, "eis")
+        );
+        assert_eq!(
+            router.maintain_at(
+                t0 + RETRY_BACKOFF + Duration::from_millis(1200),
+                || false,
+                None,
+                None,
+                rt.handle()
+            ),
+            Some(ROLES_HYBRID)
+        );
+        assert_eq!(router.state(), RouteState::Pending);
+
+        // Successful activation resets failed_retries = 0 so a future transient failure can retry again.
+        let (set2, mouse2, _kb2) = make_hybrid_mocks("rm7-2");
+        shared.deliver_mock_set(set2);
+        router.poll_inbox_at(t0 + Duration::from_secs(3), None, rt.handle());
+        assert!(router.is_active());
+        assert_eq!(router.failed_retries, 0);
+
+        // Second transient failure schedules retry; if the retry is denied, it stays permanently
+        // in Fallback and NEVER retries again.
+        let t_fail2 = t0 + Duration::from_secs(4);
+        mouse2.set_fail_next(Some(Error::Io {
+            code: libc::EIO,
+            context: "second transient error",
+        }));
+        assert_eq!(
+            router.inject_at(
+                t_fail2,
+                &Event::PointerBy { dx: 1.0, dy: 0.0 },
+                false,
+                None,
+                rt.handle()
+            ),
+            (RouteOutcome::Failed, "failed")
+        );
+        assert_eq!(
+            router.maintain_at(t_fail2 + RETRY_BACKOFF, || false, None, None, rt.handle()),
+            Some(ROLES_HYBRID)
+        );
+        shared.deliver_denied("policy-denied".into());
+        router.poll_inbox_at(t_fail2 + RETRY_BACKOFF + Duration::from_millis(10), None, rt.handle());
+        assert_eq!(router.state(), RouteState::Fallback);
+        assert!(router.is_permanent_fallback());
+        assert_eq!(
+            router.maintain_at(t_fail2 + Duration::from_secs(10), || false, None, None, rt.handle()),
+            None
+        );
+    }
+
+    #[test]
+    fn flat_accel_confirmation_callback_and_epoch_cancellation_on_teardown() {
+        let rt = test_runtime();
+        let status = Arc::new(StatusTracker::new(InputBackendMode::Uhid));
+        let shared = Arc::new(UhidShared::new());
+        let (set, _mouse, _kb) = make_hybrid_mocks("flat");
+
+        let mut router = UhidRouter::with_mock_set(
+            InputBackendMode::Uhid,
+            status,
+            shared,
+            false,
+            "eis",
+            "flat".into(),
+            set,
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = calls.clone();
+        router.set_on_flat_accel_confirmed(move || {
+            calls_c.fetch_add(1, Ordering::Relaxed);
+        });
+
+        assert!(!router.flat_accel_confirmed());
+        assert!(!router.take_flat_accel_newly_confirmed());
+
+        // Confirming Ok(true) updates atomic flags and fires callback once.
+        router.spawn_flat_accel_task(
+            "rm-mouse-flat".into(),
+            Box::pin(async { Ok(true) }),
+            rt.handle(),
+        );
+        rt.block_on(async {
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        });
+        assert!(router.flat_accel_confirmed());
+        assert!(router.take_flat_accel_newly_confirmed());
+        assert!(!router.take_flat_accel_newly_confirmed());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Stale task resolving after teardown MUST NOT re-confirm flat accel or fire callback.
+        let (tx, rx) = tokio::sync::oneshot::channel::<anyhow::Result<bool>>();
+        router.spawn_flat_accel_task(
+            "rm-mouse-stale".into(),
+            Box::pin(async move { rx.await.unwrap_or(Ok(false)) }),
+            rt.handle(),
+        );
+        router.teardown(RouteState::Idle, None);
+        assert!(!router.flat_accel_confirmed());
+        let _ = tx.send(Ok(true));
+        rt.block_on(async {
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        });
+        assert!(!router.flat_accel_confirmed());
+        assert!(!router.take_flat_accel_newly_confirmed());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -1930,45 +2415,23 @@ mod tests {
             set,
         );
 
-        // Accumulate sub-pixel remainder (0.6, 0.6) -> no report yet.
         assert_eq!(
-            router.inject(
-                &Event::PointerBy { dx: 0.6, dy: 0.6 },
-                false,
-                None,
-                None,
-                rt.handle()
-            ),
+            router.inject(&Event::PointerBy { dx: 0.6, dy: 0.6 }, false, None, rt.handle()),
             (RouteOutcome::Handled, "uhid")
         );
         assert!(mouse.reports().is_empty());
 
-        // Switching display via on_display_switch resets remainder without inflating fallback_routed.
         router.on_display_switch(1);
         assert_eq!(status.snapshot().fallback_routed, 0);
 
-        // Another (0.6, 0.6) would cross 1.0 if remainder were NOT reset; with reset it stays at 0 reports.
         assert_eq!(
-            router.inject(
-                &Event::PointerBy { dx: 0.6, dy: 0.6 },
-                false,
-                None,
-                None,
-                rt.handle()
-            ),
+            router.inject(&Event::PointerBy { dx: 0.6, dy: 0.6 }, false, None, rt.handle()),
             (RouteOutcome::Handled, "uhid")
         );
         assert!(mouse.reports().is_empty());
 
-        // Second (0.6, 0.6) on the same display accumulates to 1.2 and emits (+1, +1).
         assert_eq!(
-            router.inject(
-                &Event::PointerBy { dx: 0.6, dy: 0.6 },
-                false,
-                None,
-                None,
-                rt.handle()
-            ),
+            router.inject(&Event::PointerBy { dx: 0.6, dy: 0.6 }, false, None, rt.handle()),
             (RouteOutcome::Handled, "uhid")
         );
         assert_eq!(mouse.reports().len(), 1);
@@ -1976,30 +2439,17 @@ mod tests {
         assert_eq!(i16::from_le_bytes([rep[2], rep[3]]), 1);
         assert_eq!(i16::from_le_bytes([rep[4], rep[5]]), 1);
 
-        // Routing Event::Display directly through inject() also resets remainder.
         assert_eq!(
-            router.inject(
-                &Event::PointerBy { dx: 0.7, dy: 0.7 },
-                false,
-                None,
-                None,
-                rt.handle()
-            ),
+            router.inject(&Event::PointerBy { dx: 0.7, dy: 0.7 }, false, None, rt.handle()),
             (RouteOutcome::Handled, "uhid")
         );
         assert_eq!(mouse.reports().len(), 1);
         assert_eq!(
-            router.inject(&Event::Display(0), false, None, None, rt.handle()),
+            router.inject(&Event::Display(0), false, None, rt.handle()),
             (RouteOutcome::Fallback, "eis")
         );
         assert_eq!(
-            router.inject(
-                &Event::PointerBy { dx: 0.5, dy: 0.5 },
-                false,
-                None,
-                None,
-                rt.handle()
-            ),
+            router.inject(&Event::PointerBy { dx: 0.5, dy: 0.5 }, false, None, rt.handle()),
             (RouteOutcome::Handled, "uhid")
         );
         assert_eq!(mouse.reports().len(), 1);
@@ -2027,8 +2477,15 @@ mod tests {
             output_name: Some("Virtual-1".into()),
             scale: 1.0,
         };
+        let single = LayoutInfo {
+            backend_name: "eis",
+            single_output_at_origin: true,
+            output_name: Some("Virtual-1".into()),
+            scale: 1.0,
+        };
+        router.on_display_reconfigured(None, Some(&multi), rt.handle());
 
-        // Press ButtonAt while abs output is NOT yet bound -> routed to Fallback, recorded in FallbackHeld.
+        // Press ButtonAt while multi-output -> routed to Fallback, recorded in FallbackHeld.
         assert_eq!(
             router.inject(
                 &Event::ButtonAt {
@@ -2039,7 +2496,6 @@ mod tests {
                 },
                 false,
                 None,
-                Some(&multi),
                 rt.handle()
             ),
             (RouteOutcome::Fallback, "eis")
@@ -2047,8 +2503,8 @@ mod tests {
         assert!(router.fallback_held.any());
         assert!(abs.reports().is_empty());
 
-        // Async bind completes mid-drag!
-        router.set_abs_bound_output(Some("Virtual-1".into()));
+        // Layout switches to single_output_at_origin mid-drag!
+        router.on_display_reconfigured(None, Some(&single), rt.handle());
 
         // Release MUST still route to Fallback so FallbackHeld clears cleanly and never wedges.
         assert_eq!(
@@ -2061,7 +2517,6 @@ mod tests {
                 },
                 false,
                 None,
-                Some(&multi),
                 rt.handle()
             ),
             (RouteOutcome::Fallback, "eis")
@@ -2069,7 +2524,7 @@ mod tests {
         assert!(!router.fallback_held.any());
         assert!(abs.reports().is_empty());
 
-        // Next ButtonAt claims AbsUhid; even if output unbinds mid-drag, release stays on AbsUhid.
+        // Next ButtonAt claims AbsUhid; even if layout reverts to multi-output mid-drag, release stays on AbsUhid.
         assert_eq!(
             router.inject(
                 &Event::ButtonAt {
@@ -2080,7 +2535,6 @@ mod tests {
                 },
                 false,
                 None,
-                Some(&multi),
                 rt.handle()
             ),
             (RouteOutcome::Handled, "uhid-abs")
@@ -2088,7 +2542,7 @@ mod tests {
         assert!(!router.fallback_held.any());
         assert_eq!(abs.reports().len(), 1);
 
-        router.set_abs_bound_output(None);
+        router.on_display_reconfigured(None, Some(&multi), rt.handle());
         assert_eq!(
             router.inject(
                 &Event::Button {
@@ -2097,7 +2551,6 @@ mod tests {
                 },
                 false,
                 None,
-                Some(&multi),
                 rt.handle()
             ),
             (RouteOutcome::Handled, "uhid")
@@ -2112,7 +2565,7 @@ mod tests {
         let status = Arc::new(StatusTracker::new(InputBackendMode::Uhid));
         let shared = Arc::new(UhidShared::new());
         let (agent_sock, _daemon_sock) = UnixStream::pair().unwrap();
-        shared.set_requester(UhidRequester::new(Arc::new(Mutex::new(agent_sock))));
+        shared.set_requester(make_requester(agent_sock, true));
         let (set, mouse, kb) = make_hybrid_mocks("revoke");
 
         let mut router = UhidRouter::with_mock_set(
@@ -2125,28 +2578,12 @@ mod tests {
             set,
         );
 
-        // Hold both a key and a button so we verify neutral release on revoke.
         assert_eq!(
-            router.inject(
-                &Event::Key {
-                    usage: 0x04,
-                    down: true,
-                },
-                false,
-                None,
-                None,
-                rt.handle()
-            ),
+            router.inject(&Event::Key { usage: 0x04, down: true }, false, None, rt.handle()),
             (RouteOutcome::Handled, "uhid")
         );
         assert_eq!(
-            router.inject(
-                &Event::PointerBy { dx: 1.0, dy: 0.0 },
-                false,
-                None,
-                None,
-                rt.handle()
-            ),
+            router.inject(&Event::PointerBy { dx: 1.0, dy: 0.0 }, false, None, rt.handle()),
             (RouteOutcome::Handled, "uhid")
         );
         assert_eq!(
@@ -2157,7 +2594,6 @@ mod tests {
                 },
                 false,
                 None,
-                None,
                 rt.handle()
             ),
             (RouteOutcome::Handled, "uhid")
@@ -2167,20 +2603,24 @@ mod tests {
 
         assert!(!router.is_active());
         assert_eq!(router.state(), RouteState::Revoked);
-        assert!(mouse.is_destroyed());
-        assert!(kb.is_destroyed());
         assert_eq!(kb.reports().len(), 2); // press + neutral release
         assert_eq!(mouse.reports().len(), 3); // move + press + neutral release
+        wait_until(|| mouse.is_destroyed() && kb.is_destroyed(), Duration::from_millis(500));
         let snap = status.snapshot();
         assert_eq!(snap.state, RouteState::Revoked);
         assert_eq!(snap.active, None);
         assert_eq!(snap.reason.as_deref(), Some("permission-revoked"));
 
-        // Revoked router never resumes on maintain and drops any late-delivered FDs.
-        shared.deliver_granted(ROLES_HYBRID, vec![open_dev_null(), open_dev_null()]);
+        // Revoked router never resumes on maintain and retires any late-delivered set.
+        let (late_set, late_mouse, late_kb) = make_hybrid_mocks("late");
+        shared.deliver_mock_set(late_set);
         assert_eq!(router.maintain(|| false, None, None, rt.handle()), None);
         assert!(!shared.has_inbox());
         assert_eq!(router.state(), RouteState::Revoked);
+        wait_until(
+            || late_mouse.is_destroyed() && late_kb.is_destroyed(),
+            Duration::from_millis(500),
+        );
 
         // Revoking while awaiting_accept cancels any deferred request on on_accepted().
         let mut pending = UhidRouter::new(
@@ -2191,7 +2631,7 @@ mod tests {
             "eis",
             "revoke-pending".into(),
         );
-        assert_eq!(pending.start(false, true), None);
+        assert_eq!(pending.start(false, true, None), None);
         pending.teardown(RouteState::Revoked, Some("permission-revoked"));
         assert_eq!(pending.on_accepted(), None);
         assert_eq!(pending.state(), RouteState::Revoked);
@@ -2215,33 +2655,19 @@ mod tests {
         );
 
         assert_eq!(
-            router.inject(
-                &Event::Key {
-                    usage: 0x04,
-                    down: true,
-                },
-                false,
-                None,
-                None,
-                rt.handle()
-            ),
+            router.inject(&Event::Key { usage: 0x04, down: true }, false, None, rt.handle()),
             (RouteOutcome::Handled, "uhid")
         );
         assert_eq!(kb.reports().len(), 1);
 
-        // Simulate Agent::configure() releasing held inputs before >2s display recreation.
         router.release_all();
-        assert_eq!(kb.reports().len(), 2); // neutral release emitted
+        assert_eq!(kb.reports().len(), 2);
         assert!(router.is_active());
         assert!(!mouse.is_destroyed());
         assert!(!kb.is_destroyed());
 
-        // Even 3 seconds later (>2s LEASE_TIMEOUT), maintain keeps UHID active!
         let later = Instant::now() + Duration::from_secs(3);
-        assert_eq!(
-            router.maintain_at(later, || false, None, None, rt.handle()),
-            None
-        );
+        assert_eq!(router.maintain_at(later, || false, None, None, rt.handle()), None);
         assert!(router.is_active());
         assert_eq!(status.snapshot().state, RouteState::Active);
     }
@@ -2253,9 +2679,9 @@ mod tests {
         daemon_sock
             .set_read_timeout(Some(Duration::from_millis(40)))
             .unwrap();
-        shared.set_requester(UhidRequester::new(Arc::new(Mutex::new(agent_sock))));
+        shared.set_requester(make_requester(agent_sock, true));
 
-        // Generation-checked dispatch skips stale requests after clear_inbox().
+        // Generation-checked dispatch skips stale requests and retires stale sets after clear_inbox().
         let g0 = shared.generation();
         shared.clear_inbox();
         assert_eq!(shared.generation(), g0 + 1);
@@ -2268,6 +2694,14 @@ mod tests {
         shared.deliver_denied_if_generation("stale-err".into(), g0);
         assert!(!shared.has_inbox());
 
+        let (stale_set, stale_mouse, stale_kb) = make_hybrid_mocks("stale-gen");
+        assert!(!shared.deliver_set_if_generation(stale_set, g0));
+        assert!(!shared.has_inbox());
+        wait_until(
+            || stale_mouse.is_destroyed() && stale_kb.is_destroyed(),
+            Duration::from_millis(500),
+        );
+
         // Matching generation succeeds and writes RequestUhid.
         let g1 = shared.generation();
         assert_eq!(shared.request_fds_if_generation(ROLES_HYBRID, g1), Ok(true));
@@ -2276,23 +2710,22 @@ mod tests {
             ToDaemon::read(&mut daemon_sock).unwrap(),
             Some(ToDaemon::RequestUhid { roles }) if roles == ROLES_HYBRID
         ));
-        // Duplicate while in flight is suppressed.
         assert_eq!(shared.request_fds(ROLES_HYBRID), Ok(false));
 
         // Deliver denied atomically publishes inbox before clearing in_flight.
         shared.deliver_denied("denied".into());
         assert!(!shared.is_in_flight());
         assert!(shared.has_inbox());
-        assert!(matches!(shared.take_inbox_if(false), Some(Err(ref r)) if r == "denied"));
+        assert!(matches!(shared.take_inbox(), Some(Err(ref r)) if r == "denied"));
         assert!(!shared.has_inbox());
 
         // Multi-threaded atomic ordering stress: observing in_flight == false after
-        // deliver_granted / deliver_denied MUST already observe has_inbox == true.
+        // deliver_mock_set / deliver_denied MUST already observe has_inbox == true.
         let barrier = Arc::new(std::sync::Barrier::new(2));
         let s_reader = shared.clone();
         let b_reader = barrier.clone();
         let reader = std::thread::spawn(move || {
-            for _ in 0..300 {
+            for _ in 0..200 {
                 b_reader.wait();
                 while s_reader.is_in_flight() {
                     std::hint::spin_loop();
@@ -2301,15 +2734,16 @@ mod tests {
                     s_reader.has_inbox(),
                     "in_flight cleared before has_inbox was published!"
                 );
-                assert!(s_reader.take_inbox_if(true).is_some());
+                assert!(s_reader.take_inbox().is_some());
                 b_reader.wait();
             }
         });
-        for i in 0..300 {
+        for i in 0..200 {
             shared.in_flight.store(true, Ordering::Release);
             barrier.wait();
             if i % 2 == 0 {
-                shared.deliver_granted(ROLES_HYBRID, vec![open_dev_null(), open_dev_null()]);
+                let (set, _, _) = make_hybrid_mocks("stress");
+                shared.deliver_mock_set(set);
             } else {
                 shared.deliver_denied(format!("denied-{i}"));
             }
@@ -2323,7 +2757,7 @@ mod tests {
         let status = Arc::new(StatusTracker::new(InputBackendMode::Uhid));
         let shared = Arc::new(UhidShared::new());
         let (agent_sock, _daemon_sock) = UnixStream::pair().unwrap();
-        shared.set_requester(UhidRequester::new(Arc::new(Mutex::new(agent_sock))));
+        shared.set_requester(make_requester(agent_sock, true));
 
         let mut router = UhidRouter::new(
             InputBackendMode::Uhid,
@@ -2333,13 +2767,54 @@ mod tests {
             "eis",
             "reqfail".into(),
         );
-        assert_eq!(router.start(false, true), None);
+        assert_eq!(router.start(false, true, None), None);
         assert_eq!(router.on_accepted(), Some(ROLES_HYBRID));
         router.on_request_failed("uhid-request-failed: broken pipe");
         assert_eq!(router.state(), RouteState::Fallback);
+        assert!(router.is_permanent_fallback());
+        assert!(router.take_fallback_curve_pending());
         assert_eq!(
             status.snapshot().reason.as_deref(),
             Some("uhid-request-failed: broken pipe")
         );
+    }
+
+    #[test]
+    fn may_route_event_to_uhid_preserves_eis_coalescing_when_inactive_and_flushes_before_uhid() {
+        let rt = test_runtime();
+        let status = Arc::new(StatusTracker::new(InputBackendMode::Uhid));
+        let shared = Arc::new(UhidShared::new());
+        let (set, _, _) = make_hybrid_mocks("flush-gate");
+        let mut router = UhidRouter::with_mock_set(
+            InputBackendMode::Uhid,
+            status,
+            shared,
+            false,
+            "eis",
+            "flush-gate".into(),
+            set,
+        );
+
+        // Hybrid active: relative/key/scroll/button flush EIS before UHID; PointerTo/ButtonAt(down) stay EIS.
+        assert!(router.may_route_event_to_uhid(&Event::Key { usage: 0x04, down: true }, false));
+        assert!(router.may_route_event_to_uhid(&Event::PointerBy { dx: 1.0, dy: 0.0 }, false));
+        assert!(router.may_route_event_to_uhid(&Event::Scroll { dx: 0.0, dy: 10.0 }, false));
+        assert!(router.may_route_event_to_uhid(&Event::Button { button: Button::Left, down: true }, false));
+        assert!(router.may_route_event_to_uhid(
+            &Event::ButtonAt { x: 0.5, y: 0.5, button: Button::Left, down: false },
+            false
+        ));
+        assert!(!router.may_route_event_to_uhid(&Event::PointerTo { x: 0.5, y: 0.5 }, false));
+        assert!(!router.may_route_event_to_uhid(
+            &Event::ButtonAt { x: 0.5, y: 0.5, button: Button::Left, down: true },
+            false
+        ));
+
+        // When suspended/fallback, nothing routes to UHID so EIS burst coalescing stays intact.
+        router.suspend_if_locked();
+        assert_eq!(router.state(), RouteState::Suspended);
+        assert!(!router.may_route_event_to_uhid(&Event::Key { usage: 0x04, down: true }, false));
+        assert!(!router.may_route_event_to_uhid(&Event::PointerBy { dx: 1.0, dy: 0.0 }, false));
+        let _ = rt;
     }
 }

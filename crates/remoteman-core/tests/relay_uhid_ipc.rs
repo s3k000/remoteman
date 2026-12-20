@@ -407,6 +407,9 @@ fn uhid_requester_concurrent_requests_stay_framed() {
 
     let shared_writer = Arc::new(Mutex::new(tx));
     let requester = UhidRequester::new(Arc::clone(&shared_writer));
+    assert!(!requester.is_supported());
+    requester.set_supported(true);
+    assert!(requester.is_supported());
     let start_barrier = Arc::new(Barrier::new(THREADS + 1));
 
     let mut expected_roles = [0usize; 256];
