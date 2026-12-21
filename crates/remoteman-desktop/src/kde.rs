@@ -514,8 +514,47 @@ impl VirtualDisplay {
                             {
                                 Ok(reply) => match reply.body().deserialize::<OwnedValue>().ok().and_then(|v| dbus_bool_variant(&v)) {
                                     Some(true) => {
-                                        tracing::debug!(%sysname, %uniq, "enabled flat pointer acceleration profile on KWin UHID mouse");
-                                        return Ok(true);
+                                        // Also ensure pointerAcceleration is 0.0 so KWin flat
+                                        // profile delivers true 1.0 linear gain without any
+                                        // persisted per-device speed offset.
+                                        if let Err(e) = conn
+                                            .call_method(
+                                                Some("org.kde.KWin"),
+                                                path.as_str(),
+                                                Some("org.freedesktop.DBus.Properties"),
+                                                "Set",
+                                                &("org.kde.KWin.InputDevice", "pointerAcceleration", Value::from(0.0f64)),
+                                            )
+                                            .await
+                                        {
+                                            tracing::warn!(%sysname, %uniq, error = %e, "KWin did not accept pointerAcceleration=0.0 for UHID mouse");
+                                            return Ok(false);
+                                        }
+                                        match conn
+                                            .call_method(
+                                                Some("org.kde.KWin"),
+                                                path.as_str(),
+                                                Some("org.freedesktop.DBus.Properties"),
+                                                "Get",
+                                                &("org.kde.KWin.InputDevice", "pointerAcceleration"),
+                                            )
+                                            .await
+                                        {
+                                            Ok(accel_reply) => match accel_reply.body().deserialize::<OwnedValue>().ok().and_then(|v| dbus_f64_variant(&v)) {
+                                                Some(v) if v.is_finite() && v.abs() < 1e-4 => {
+                                                    tracing::debug!(%sysname, %uniq, "enabled flat pointer acceleration (0.0) on KWin UHID mouse");
+                                                    return Ok(true);
+                                                }
+                                                other => {
+                                                    tracing::warn!(%sysname, %uniq, value = ?other, "KWin kept non-zero pointerAcceleration for UHID mouse");
+                                                    return Ok(false);
+                                                }
+                                            },
+                                            Err(e) => {
+                                                tracing::warn!(%sysname, %uniq, error = %e, "could not read back KWin pointerAcceleration for UHID mouse");
+                                                return Ok(false);
+                                            }
+                                        }
                                     }
                                     Some(false) => {
                                         tracing::warn!(%sysname, %uniq, "KWin kept pointerAccelerationProfileFlat=false for UHID mouse");
@@ -767,6 +806,10 @@ fn kde_backend_name(has_eis: bool) -> &'static str {
 
 fn dbus_bool_variant(value: &OwnedValue) -> Option<bool> {
     bool::try_from(value).ok()
+}
+
+fn dbus_f64_variant(value: &OwnedValue) -> Option<f64> {
+    f64::try_from(value).ok()
 }
 
 /// Whether `output_name` is the only enabled output in `outputs` and sits at `(0, 0)`.
@@ -1087,6 +1130,9 @@ mod tests {
         assert_eq!(dbus_bool_variant(&OwnedValue::from(false)), Some(false));
         assert_eq!(dbus_bool_variant(&OwnedValue::from(1u32)), None);
         assert_eq!(dbus_bool_variant(&OwnedValue::try_from(Value::from("true")).unwrap()), None);
+        assert_eq!(dbus_f64_variant(&OwnedValue::from(0.0f64)), Some(0.0));
+        assert_eq!(dbus_f64_variant(&OwnedValue::from(-0.25f64)), Some(-0.25));
+        assert_eq!(dbus_f64_variant(&OwnedValue::from(true)), None);
     }
 
     #[test]

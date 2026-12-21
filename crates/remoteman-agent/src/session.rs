@@ -666,6 +666,9 @@ impl InputBackend for AgentInputBackend {
             };
             let layout = desktop.as_deref().map(VirtualDisplay::layout_info);
             let locked = self.locked_hint.load(Ordering::Acquire);
+            if locked {
+                router.suspend_if_locked();
+            }
             let req = router
                 .maintain(|| locked, desktop.as_deref(), layout.as_ref(), &self.runtime)
                 .map(|roles| (roles, router.shared_generation()));

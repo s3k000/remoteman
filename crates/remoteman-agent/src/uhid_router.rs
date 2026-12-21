@@ -709,6 +709,10 @@ impl UhidRouter {
     }
 
     fn handle_transient_failure(&mut self, now: Instant) {
+        self.handle_transient_failure_with_reason(now, "io-or-lease-error");
+    }
+
+    fn handle_transient_failure_with_reason(&mut self, now: Instant, reason: &'static str) {
         if let Some(set) = self.set.take() {
             retire_set_async(set);
         }
@@ -720,7 +724,7 @@ impl UhidRouter {
         self.status.set_route(
             Some(self.fallback_name),
             RouteState::Fallback,
-            Some("io-or-lease-error"),
+            Some(reason),
         );
         if self.failed_retries < MAX_FAILED_RETRIES
             && !self.is_greeter
@@ -843,7 +847,7 @@ impl UhidRouter {
                 fallback = self.fallback_name,
                 "UHID devices did not receive UHID_OPEN before timeout; tearing down and using fallback"
             );
-            self.enter_permanent_fallback("open-timeout");
+            self.handle_transient_failure_with_reason(now, "open-timeout");
         }
     }
 
@@ -2156,10 +2160,27 @@ mod tests {
 
         router2.poll_inbox_at(t0 + OPEN_WAIT_TIMEOUT, None, rt.handle());
         assert_eq!(router2.state(), RouteState::Fallback);
+        assert!(!router2.is_permanent_fallback(), "first open-timeout schedules one bounded retry");
+        assert_eq!(status2.snapshot().reason.as_deref(), Some("open-timeout"));
+        wait_until(|| mouse2.is_destroyed() && kb2.is_destroyed(), Duration::from_millis(500));
+
+        // Retry after backoff; a second open-timeout transitions to permanent fallback.
+        let t_retry = t0 + OPEN_WAIT_TIMEOUT + RETRY_BACKOFF;
+        assert_eq!(
+            router2.maintain_at(t_retry, || false, None, None, rt.handle()),
+            Some(ROLES_HYBRID)
+        );
+        let (set3, mouse3, kb3) = make_hybrid_mocks("rm1-3");
+        mouse3.set_opened(false);
+        kb3.set_opened(false);
+        shared2.deliver_mock_set(set3);
+        router2.poll_inbox_at(t_retry, None, rt.handle());
+        router2.poll_inbox_at(t_retry + OPEN_WAIT_TIMEOUT, None, rt.handle());
+        assert_eq!(router2.state(), RouteState::Fallback);
         assert!(router2.is_permanent_fallback());
         assert_eq!(status2.snapshot().reason.as_deref(), Some("open-timeout"));
         assert!(router2.take_fallback_curve_pending());
-        wait_until(|| mouse2.is_destroyed() && kb2.is_destroyed(), Duration::from_millis(500));
+        wait_until(|| mouse3.is_destroyed() && kb3.is_destroyed(), Duration::from_millis(500));
     }
 
     #[test]

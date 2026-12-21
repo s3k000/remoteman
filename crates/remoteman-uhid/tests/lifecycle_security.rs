@@ -2378,7 +2378,36 @@ fn magic_sysrq_blocked_in_every_order_while_alt_prtsc_preserved() {
                 assert_no_sysrq_report(&kb.mock.reports());
             }
         }
+
+        // Latched Magic SysRq (Alt↓ PrtSc↓ PrtSc↑ B↓) and dual-Alt handoff (LAlt↓ RAlt↓ PrtSc↓
+        // PrtSc↑ LAlt↑ B↓) must also be refused until every Alt key is released.
+        let (mut set, _mouse, kb, _abs, _ops) = make_full_set("sysrq-latched");
+        let status = StatusTracker::new(InputBackendMode::UhidFull);
+        assert_eq!(set.inject(&Event::Key { usage: alt, down: true }, true, &status), RouteOutcome::Handled);
+        assert_eq!(set.inject(&Event::Key { usage: prtsc, down: true }, true, &status), RouteOutcome::Handled);
+        assert_eq!(set.inject(&Event::Key { usage: prtsc, down: false }, true, &status), RouteOutcome::Handled);
+        let reports_before = kb.mock.reports().len();
+        assert_eq!(set.inject(&Event::Key { usage: 0x05, down: true }, true, &status), RouteOutcome::Refused);
+        assert_eq!(kb.mock.reports().len(), reports_before);
+        assert_eq!(set.inject(&Event::Key { usage: alt, down: false }, true, &status), RouteOutcome::Handled);
+        assert!(!set.any_held());
+        assert_eq!(set.inject(&Event::Key { usage: 0x05, down: true }, true, &status), RouteOutcome::Handled);
     }
+
+    // Dual-Alt latched handoff: LAlt↓ RAlt↓ PrtSc↓ PrtSc↑ LAlt↑ B↓ refused until RAlt↑.
+    let (mut set, _mouse, kb, _abs, _ops) = make_full_set("sysrq-dual-alt");
+    let status = StatusTracker::new(InputBackendMode::UhidFull);
+    assert_eq!(set.inject(&Event::Key { usage: 0xE2, down: true }, true, &status), RouteOutcome::Handled);
+    assert_eq!(set.inject(&Event::Key { usage: 0xE6, down: true }, true, &status), RouteOutcome::Handled);
+    assert_eq!(set.inject(&Event::Key { usage: prtsc, down: true }, true, &status), RouteOutcome::Handled);
+    assert_eq!(set.inject(&Event::Key { usage: prtsc, down: false }, true, &status), RouteOutcome::Handled);
+    assert_eq!(set.inject(&Event::Key { usage: 0xE2, down: false }, true, &status), RouteOutcome::Handled);
+    let reports_before = kb.mock.reports().len();
+    assert_eq!(set.inject(&Event::Key { usage: 0x05, down: true }, true, &status), RouteOutcome::Refused);
+    assert_eq!(kb.mock.reports().len(), reports_before);
+    assert_eq!(set.inject(&Event::Key { usage: 0xE6, down: false }, true, &status), RouteOutcome::Handled);
+    assert!(!set.any_held());
+    assert_eq!(set.inject(&Event::Key { usage: 0x05, down: true }, true, &status), RouteOutcome::Handled);
 }
 
 #[test]

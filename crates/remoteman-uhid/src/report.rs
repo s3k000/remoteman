@@ -228,6 +228,9 @@ pub struct KeyboardState {
     mods: u8,
     bitmap: [u8; 19],
     consumer: u8,
+    /// Latched while an Alt key remains held after PrintScreen/SysRq (`0x46`) was pressed
+    /// together with Alt, matching Linux `drivers/tty/sysrq.c` (`sysrq_down`).
+    sysrq_armed: bool,
 }
 
 impl KeyboardState {
@@ -267,7 +270,8 @@ impl KeyboardState {
         let mut next_mods = self.mods;
         let mut next_bitmap = self.bitmap;
 
-        if (0xE0..=0xE7).contains(&usage) {
+        let is_modifier = (0xE0..=0xE7).contains(&usage);
+        if is_modifier {
             let mask = 1u8 << ((usage - 0xE0) as u8);
             if ((next_mods & mask) != 0) == down {
                 return Ok(KeyUpdate::Unchanged);
@@ -296,11 +300,16 @@ impl KeyboardState {
         }
 
         // Block Linux Magic SysRq (`Alt` + PrintScreen/SysRq `0x46` + any other non-modifier key)
-        // regardless of press order, while allowing `Alt+0x46` alone for active-window screenshots.
+        // in both held-chord and kernel-latched (`Alt↓ PrtSc↓ PrtSc↑ <cmd>↓`) sequences while
+        // preserving `Alt+0x46` alone for active-window screenshots.
+        let alt_now_held = (next_mods & MOD_ALT_MASK) != 0;
         let prtsc_idx = USAGE_PRINT_SCREEN >> 3;
         let prtsc_mask = 1u8 << (USAGE_PRINT_SCREEN & 7);
         let prtsc_set = (next_bitmap[prtsc_idx] & prtsc_mask) != 0;
-        if down && (next_mods & MOD_ALT_MASK) != 0 && prtsc_set {
+        if down && self.sysrq_armed && !is_modifier && usage != USAGE_PRINT_SCREEN as u16 {
+            return Err(Error::SysRqRefused);
+        }
+        if down && alt_now_held && prtsc_set {
             let other_non_modifier_held = next_bitmap.iter().enumerate().any(|(idx, &byte)| {
                 let masked = if idx == prtsc_idx {
                     byte & !prtsc_mask
@@ -316,6 +325,14 @@ impl KeyboardState {
 
         self.mods = next_mods;
         self.bitmap = next_bitmap;
+        if !alt_now_held {
+            self.sysrq_armed = false;
+        } else if down
+            && ((usage == USAGE_PRINT_SCREEN as u16 && alt_now_held)
+                || (matches!(usage, 0xE2 | 0xE6) && prtsc_set))
+        {
+            self.sysrq_armed = true;
+        }
         Ok(KeyUpdate::Keyboard(self.encode_keyboard_report()))
     }
 
@@ -337,6 +354,7 @@ impl KeyboardState {
     }
 
     pub fn release_keyboard(&mut self) -> Option<[u8; KEYBOARD_REPORT_LEN]> {
+        self.sysrq_armed = false;
         if !self.has_keys_held() {
             return None;
         }
@@ -860,6 +878,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn keyboard_refuses_latched_magic_sysrq_after_prtsc_release_until_all_alt_released() {
+        let lalt = 0xE2u16;
+        let ralt = 0xE6u16;
+        let prtsc = 0x46u16;
+        let reisub: [u16; 6] = [0x15, 0x08, 0x0C, 0x16, 0x18, 0x05]; // R, E, I, S, U, B
+
+        // 1. Latched order with either Alt: Alt↓ PrtSc↓ PrtSc↑ <cmd>↓ (and full R-E-I-S-U-B walk)
+        //    must all be refused while Alt stays down, and normal typing resumes once Alt releases.
+        for alt in [lalt, ralt] {
+            for [first, second] in [[alt, prtsc], [prtsc, alt]] {
+                let mut kb = KeyboardState::new();
+                assert!(matches!(kb.apply_key(first, true), Ok(KeyUpdate::Keyboard(_))));
+                assert!(matches!(kb.apply_key(second, true), Ok(KeyUpdate::Keyboard(_))));
+                // Release PrintScreen while Alt stays down: Linux sysrq_down stays latched.
+                assert!(matches!(kb.apply_key(prtsc, false), Ok(KeyUpdate::Keyboard(_))));
+                assert_eq!(kb.held_key_count(), 1);
+
+                // Every R-E-I-S-U-B command key is refused without mutating state.
+                for &cmd in &reisub {
+                    assert_eq!(kb.apply_key(cmd, true), Err(Error::SysRqRefused));
+                    assert_eq!(kb.apply_key(cmd, false).unwrap(), KeyUpdate::Unchanged);
+                }
+
+                // Tapping PrtSc again while Alt is held still works (screenshot) and stays latched.
+                assert!(matches!(kb.apply_key(prtsc, true), Ok(KeyUpdate::Keyboard(_))));
+                assert!(matches!(kb.apply_key(prtsc, false), Ok(KeyUpdate::Keyboard(_))));
+                assert_eq!(kb.apply_key(0x05, true), Err(Error::SysRqRefused));
+
+                // Releasing Alt disarms the latch so normal keys work again.
+                assert!(matches!(kb.apply_key(alt, false), Ok(KeyUpdate::Keyboard(_))));
+                assert!(!kb.any_held());
+                assert!(matches!(kb.apply_key(0x05, true), Ok(KeyUpdate::Keyboard(_))));
+            }
+        }
+
+        // 2. Dual-Alt handoff: LAlt↓ RAlt↓ PrtSc↓ PrtSc↑ LAlt↑ B↓ must STILL refuse B because
+        //    RAlt remains down; releasing RAlt clears the latch.
+        let mut kb = KeyboardState::new();
+        assert!(matches!(kb.apply_key(lalt, true), Ok(KeyUpdate::Keyboard(_))));
+        assert!(matches!(kb.apply_key(ralt, true), Ok(KeyUpdate::Keyboard(_))));
+        assert!(matches!(kb.apply_key(prtsc, true), Ok(KeyUpdate::Keyboard(_))));
+        assert!(matches!(kb.apply_key(prtsc, false), Ok(KeyUpdate::Keyboard(_))));
+        assert!(matches!(kb.apply_key(lalt, false), Ok(KeyUpdate::Keyboard(_))));
+        assert_eq!(kb.apply_key(0x05, true), Err(Error::SysRqRefused));
+        assert!(matches!(kb.apply_key(ralt, false), Ok(KeyUpdate::Keyboard(_))));
+        assert!(matches!(kb.apply_key(0x05, true), Ok(KeyUpdate::Keyboard(_))));
+
+        // 3. release_keyboard() clears the latch cleanly.
+        let mut kb = KeyboardState::new();
+        let _ = kb.apply_key(lalt, true).unwrap();
+        let _ = kb.apply_key(prtsc, true).unwrap();
+        let _ = kb.apply_key(prtsc, false).unwrap();
+        assert!(kb.release_keyboard().is_some());
+        assert!(matches!(kb.apply_key(0x05, true), Ok(KeyUpdate::Keyboard(_))));
     }
 
     #[test]
